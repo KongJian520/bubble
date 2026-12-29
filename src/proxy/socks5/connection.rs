@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -15,6 +16,17 @@ const CMD_CONNECT: u8 = 0x01;
 const ATYP_IP_V4_ADDR: u8 = 0x01;
 const ATYP_DOMAINNAME: u8 = 0x03;
 const ATYP_IP_V6_ADDR: u8 = 0x04;
+
+// RFC 1928, "Replies": REP reply field values.
+const REP_SUCCEEDED: u8 = 0x00;
+const REP_GENERAL_FAILURE: u8 = 0x01;
+const REP_CONNECTION_NOT_ALLOWED: u8 = 0x02;
+const REP_NETWORK_UNREACHABLE: u8 = 0x03;
+const REP_HOST_UNREACHABLE: u8 = 0x04;
+const REP_CONNECTION_REFUSED: u8 = 0x05;
+const REP_TTL_EXPIRED: u8 = 0x06;
+const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
+const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
 pub async fn process(mut socket: TcpStream) {
     let addrs = util::tcp_stream_addrs(&socket, false);
@@ -164,6 +176,53 @@ async fn authenticate_using_username_password(socket: &mut TcpStream) -> anyhow:
 }
 
 async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
+    match connect_target(socket).await {
+        Ok((socket2, local_addr)) => {
+            write_reply(socket, REP_SUCCEEDED, Some(local_addr))
+                .await
+                .context("connect: write reply")?;
+
+            debug!(
+                "{} - {}",
+                util::tcp_stream_addrs(socket, false),
+                util::tcp_stream_addrs(&socket2, true)
+            );
+
+            Ok(socket2)
+        }
+        Err(err) => {
+            if let Some(rep) = err.rep
+                && let Err(e) = write_reply(socket, rep, None).await
+            {
+                warn!("connect: failed to write error reply: {e:?}");
+            }
+            Err(err.source)
+        }
+    }
+}
+
+struct ConnectError {
+    /// RFC 1928 REP value to send to the client, when a reply is meaningful.
+    /// `None` is used when the client failed to send a complete request
+    /// (I/O error), so there is no usable request to reply to.
+    rep: Option<u8>,
+    source: anyhow::Error,
+}
+
+impl ConnectError {
+    fn with_reply(rep: u8, source: anyhow::Error) -> Self {
+        Self {
+            rep: Some(rep),
+            source,
+        }
+    }
+
+    fn without_reply(source: anyhow::Error) -> Self {
+        Self { rep: None, source }
+    }
+}
+
+async fn connect_target(socket: &mut TcpStream) -> Result<(TcpStream, SocketAddr), ConnectError> {
     // TODO minimize the number of system calls
 
     // +----+-----+-------+------+----------+----------+
@@ -177,11 +236,28 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
     socket
         .read_exact(&mut buf[..4])
         .await
-        .context("connect: read basics")?;
+        .context("connect: read basics")
+        .map_err(ConnectError::without_reply)?;
 
-    ensure!(buf[0] == VERSION, "connect: invalid VERSION: {}", buf[0]);
-    ensure!(buf[1] == CMD_CONNECT, "connect: invalid CMD: {}", buf[1]);
-    ensure!(buf[2] == 0x00, "connect: invalid RSV: {}", buf[2]);
+    if buf[0] != VERSION {
+        return Err(ConnectError::with_reply(
+            REP_GENERAL_FAILURE,
+            anyhow!("connect: invalid VERSION: {}", buf[0]),
+        ));
+    }
+    if buf[1] != CMD_CONNECT {
+        // RFC 1928, "Replies": X'07' Command not supported.
+        return Err(ConnectError::with_reply(
+            REP_COMMAND_NOT_SUPPORTED,
+            anyhow!("connect: invalid CMD: {}", buf[1]),
+        ));
+    }
+    if buf[2] != 0x00 {
+        return Err(ConnectError::with_reply(
+            REP_GENERAL_FAILURE,
+            anyhow!("connect: invalid RSV: {}", buf[2]),
+        ));
+    }
 
     let dst_addr = match buf[3] {
         ATYP_IP_V4_ADDR => {
@@ -189,9 +265,14 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
             socket
                 .read_exact(&mut ip)
                 .await
-                .context("connect: read ipv4 addr")?;
+                .context("connect: read ipv4 addr")
+                .map_err(ConnectError::without_reply)?;
 
-            let port = socket.read_u16().await.context("connect: read ipv4 port")?;
+            let port = socket
+                .read_u16()
+                .await
+                .context("connect: read ipv4 port")
+                .map_err(ConnectError::without_reply)?;
             let addr = (ip, port).into();
             debug!(
                 "{} - connect to: {}",
@@ -206,9 +287,14 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
             socket
                 .read_exact(&mut ip)
                 .await
-                .context("connect: read ipv6 addr")?;
+                .context("connect: read ipv6 addr")
+                .map_err(ConnectError::without_reply)?;
 
-            let port = socket.read_u16().await.context("connect: read ipv6 port")?;
+            let port = socket
+                .read_u16()
+                .await
+                .context("connect: read ipv6 port")
+                .map_err(ConnectError::without_reply)?;
             let addr = (ip, port).into();
             debug!(
                 "{} - connect to: {}",
@@ -222,22 +308,26 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
             let n = socket
                 .read_u8()
                 .await
-                .context("connect: read domainname length")? as usize;
+                .context("connect: read domainname length")
+                .map_err(ConnectError::without_reply)? as usize;
 
             let domain_name = &mut buf[..n];
 
             socket
                 .read_exact(domain_name)
                 .await
-                .context("connect: read domainname")?;
+                .context("connect: read domainname")
+                .map_err(ConnectError::without_reply)?;
 
-            let domain_name =
-                std::str::from_utf8(domain_name).context("connect: str::from_utf8(domain_name)")?;
+            let domain_name = std::str::from_utf8(domain_name)
+                .context("connect: str::from_utf8(domain_name)")
+                .map_err(|e| ConnectError::with_reply(REP_HOST_UNREACHABLE, e))?;
 
             let port = socket
                 .read_u16()
                 .await
-                .context("connect: read domain_name port")?;
+                .context("connect: read domain_name port")
+                .map_err(ConnectError::without_reply)?;
 
             debug!(
                 "{} - connect to: {}:{}",
@@ -248,7 +338,8 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
 
             let iter = net::lookup_host((domain_name, port))
                 .await
-                .context("connect: lookup_host")?;
+                .context("connect: lookup_host")
+                .map_err(|e| ConnectError::with_reply(REP_HOST_UNREACHABLE, e))?;
 
             let mut addr = None;
             for a in iter {
@@ -257,15 +348,26 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
                     break;
                 }
             }
-            addr.ok_or_else(|| anyhow!("connect: lookup_host: empty: {}:{}", domain_name, port))?
+            addr.ok_or_else(|| anyhow!("connect: lookup_host: empty: {}:{}", domain_name, port))
+                .map_err(|e| ConnectError::with_reply(REP_HOST_UNREACHABLE, e))?
         }
 
-        _ => bail!("connect: invalid ATYP: {}", buf[3]),
+        _ => {
+            // RFC 1928, "Replies": X'08' Address type not supported.
+            return Err(ConnectError::with_reply(
+                REP_ADDRESS_TYPE_NOT_SUPPORTED,
+                anyhow!("connect: invalid ATYP: {}", buf[3]),
+            ));
+        }
     };
 
     let socket2 = match dst_addr {
-        SocketAddr::V4(_) => TcpSocket::new_v4().context("connect: TcpSocket::new_v4")?,
-        SocketAddr::V6(_) => TcpSocket::new_v6().context("connect: TcpSocket::new_v6")?,
+        SocketAddr::V4(_) => TcpSocket::new_v4()
+            .context("connect: TcpSocket::new_v4")
+            .map_err(|e| ConnectError::with_reply(REP_GENERAL_FAILURE, e))?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()
+            .context("connect: TcpSocket::new_v6")
+            .map_err(|e| ConnectError::with_reply(REP_GENERAL_FAILURE, e))?,
     };
 
     {
@@ -278,33 +380,26 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
         // }
     }
 
-    let socket2 = socket2
-        .connect(dst_addr)
-        .await
-        .context("connect: socket2.connect")?;
+    let socket2 = match socket2.connect(dst_addr).await {
+        Ok(socket2) => socket2,
+        Err(err) => {
+            let rep = rep_for_connect_error(&err);
+            return Err(ConnectError::with_reply(
+                rep,
+                anyhow::Error::new(err).context("connect: socket2.connect"),
+            ));
+        }
+    };
 
     let local_addr = socket2
         .local_addr()
-        .context("connect: socket2.local_addr")?;
+        .context("connect: socket2.local_addr")
+        .map_err(|e| ConnectError::with_reply(REP_GENERAL_FAILURE, e))?;
 
-    let (reply_buf, reply_len) = encode_connect_reply(local_addr);
-    let reply = &reply_buf[..reply_len];
-
-    socket
-        .write_all(reply)
-        .await
-        .context("connect: write replay")?;
-
-    debug!(
-        "{} - {}",
-        util::tcp_stream_addrs(socket, false),
-        util::tcp_stream_addrs(&socket2, true)
-    );
-
-    Ok(socket2)
+    Ok((socket2, local_addr))
 }
 
-/// Encode the SOCKS5 reply for a successful CONNECT request.
+/// Encode a SOCKS5 reply.
 ///
 /// RFC 1928 (SOCKS Protocol Version 5), "Replies":
 ///
@@ -315,20 +410,35 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
 /// | 1  |  1  | X'00' |  1   | Variable |    2     |
 /// +----+-----+-------+------+----------+----------+
 ///
+///   o  REP    Reply field:
+///      o  X'00' succeeded
+///      o  X'01' general SOCKS server failure
+///      o  X'02' connection not allowed by ruleset
+///      o  X'03' Network unreachable
+///      o  X'04' Host unreachable
+///      o  X'05' Connection refused
+///      o  X'06' TTL expired
+///      o  X'07' Command not supported
+///      o  X'08' Address type not supported
+///      o  X'09' to X'FF' unassigned
+///
 ///   o  BND.PORT       server bound port in network octet order
 /// ```
+///
+/// When `bnd_addr` is `None` (failure replies), ATYP is IPv4 and
+/// BND.ADDR/BND.PORT are all zero.
 ///
 /// `BND.PORT` MUST be written in network byte order (big-endian). Do not use
 /// `to_ne_bytes()` here: on little-endian hosts it swaps the two port bytes,
 /// so a conforming client would decode the wrong port.
-fn encode_connect_reply(local_addr: SocketAddr) -> ([u8; 22], usize) {
+fn encode_reply(rep: u8, bnd_addr: Option<SocketAddr>) -> ([u8; 22], usize) {
     let mut buf = [0u8; 22];
     buf[0] = VERSION;
-    buf[1] = 0x00;
+    buf[1] = rep;
     buf[2] = 0x00;
 
-    match local_addr {
-        SocketAddr::V4(a) => {
+    match bnd_addr {
+        Some(SocketAddr::V4(a)) => {
             let ip = a.ip().octets();
             // RFC 1928: BND.PORT is in network octet order.
             let port = a.port().to_be_bytes();
@@ -339,7 +449,7 @@ fn encode_connect_reply(local_addr: SocketAddr) -> ([u8; 22], usize) {
             (buf, 10)
         }
 
-        SocketAddr::V6(a) => {
+        Some(SocketAddr::V6(a)) => {
             let ip = a.ip().octets();
             // RFC 1928: BND.PORT is in network octet order.
             let port = a.port().to_be_bytes();
@@ -349,6 +459,36 @@ fn encode_connect_reply(local_addr: SocketAddr) -> ([u8; 22], usize) {
             buf[20..22].copy_from_slice(&port);
             (buf, 22)
         }
+
+        None => {
+            buf[3] = ATYP_IP_V4_ADDR;
+            (buf, 10)
+        }
+    }
+}
+
+async fn write_reply(
+    socket: &mut TcpStream,
+    rep: u8,
+    bnd_addr: Option<SocketAddr>,
+) -> anyhow::Result<()> {
+    let (buf, len) = encode_reply(rep, bnd_addr);
+    socket
+        .write_all(&buf[..len])
+        .await
+        .context("connect: write reply")?;
+    Ok(())
+}
+
+/// Map an upstream connect error to an RFC 1928 REP reply field value.
+fn rep_for_connect_error(err: &std::io::Error) -> u8 {
+    match err.kind() {
+        ErrorKind::ConnectionRefused => REP_CONNECTION_REFUSED,
+        ErrorKind::NetworkUnreachable => REP_NETWORK_UNREACHABLE,
+        ErrorKind::HostUnreachable => REP_HOST_UNREACHABLE,
+        ErrorKind::TimedOut => REP_TTL_EXPIRED,
+        ErrorKind::PermissionDenied => REP_CONNECTION_NOT_ALLOWED,
+        _ => REP_GENERAL_FAILURE,
     }
 }
 
@@ -362,18 +502,72 @@ mod tests {
         // 0x306e distinguishes big-endian (30 6e) from little-endian (6e 30).
         let port = 0x306e;
 
-        let (reply, len) =
-            encode_connect_reply(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port)));
+        let (reply, len) = encode_reply(
+            REP_SUCCEEDED,
+            Some(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port))),
+        );
         assert_eq!(len, 10);
         assert_eq!(
             &reply[..len],
             &[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x30, 0x6e]
         );
 
-        let (reply, len) = encode_connect_reply(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+        let (reply, len) = encode_reply(
+            REP_SUCCEEDED,
+            Some(SocketAddr::from((Ipv6Addr::LOCALHOST, port))),
+        );
         assert_eq!(len, 22);
         assert_eq!(&reply[0..4], &[0x05, 0x00, 0x00, 0x04]);
         assert_eq!(&reply[4..20], &Ipv6Addr::LOCALHOST.octets());
         assert_eq!(&reply[20..22], &[0x30, 0x6e]);
+    }
+
+    #[test]
+    fn failure_replies_encode_rep_with_zero_bound_address() {
+        for rep in [
+            REP_GENERAL_FAILURE,
+            REP_CONNECTION_NOT_ALLOWED,
+            REP_NETWORK_UNREACHABLE,
+            REP_HOST_UNREACHABLE,
+            REP_CONNECTION_REFUSED,
+            REP_TTL_EXPIRED,
+            REP_COMMAND_NOT_SUPPORTED,
+            REP_ADDRESS_TYPE_NOT_SUPPORTED,
+        ] {
+            let (reply, len) = encode_reply(rep, None);
+            assert_eq!(len, 10);
+            assert_eq!(
+                &reply[..len],
+                &[VERSION, rep, 0x00, ATYP_IP_V4_ADDR, 0, 0, 0, 0, 0, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn maps_connect_errors_to_rep() {
+        assert_eq!(
+            rep_for_connect_error(&std::io::Error::from(ErrorKind::ConnectionRefused)),
+            REP_CONNECTION_REFUSED
+        );
+        assert_eq!(
+            rep_for_connect_error(&std::io::Error::from(ErrorKind::NetworkUnreachable)),
+            REP_NETWORK_UNREACHABLE
+        );
+        assert_eq!(
+            rep_for_connect_error(&std::io::Error::from(ErrorKind::HostUnreachable)),
+            REP_HOST_UNREACHABLE
+        );
+        assert_eq!(
+            rep_for_connect_error(&std::io::Error::from(ErrorKind::TimedOut)),
+            REP_TTL_EXPIRED
+        );
+        assert_eq!(
+            rep_for_connect_error(&std::io::Error::from(ErrorKind::PermissionDenied)),
+            REP_CONNECTION_NOT_ALLOWED
+        );
+        assert_eq!(
+            rep_for_connect_error(&std::io::Error::from(ErrorKind::Other)),
+            REP_GENERAL_FAILURE
+        );
     }
 }
