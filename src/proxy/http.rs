@@ -1,11 +1,15 @@
 use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full};
+use http::HeaderValue;
+use http::header::HOST;
+use http::uri::Authority;
+use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
-use hyper::{body, client, server};
 use hyper::{Method, Request, Response};
+use hyper::{body, client, server};
+use hyper_util::rt::TokioIo;
 use tokio::io::AsyncWriteExt;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -39,7 +43,7 @@ async fn handle_socket(s: TcpStream, tunnel_addr: Option<String>) {
         .preserve_header_case(true)
         .title_case_headers(true)
         .serve_connection(
-            s,
+            TokioIo::new(s),
             service_fn(|req: Request<body::Incoming>| async {
                 proxy(req, tunnel_addr.clone()).await
             }),
@@ -52,7 +56,7 @@ async fn handle_socket(s: TcpStream, tunnel_addr: Option<String>) {
 }
 
 async fn proxy(
-    req: Request<body::Incoming>,
+    mut req: Request<body::Incoming>,
     tunnel_addr: Option<String>,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     debug!("req: {:?}", req);
@@ -61,9 +65,7 @@ async fn proxy(
         match req.uri().authority().map(|auth| auth.to_string()) {
             None => {
                 error!("missing authority: {}", req.uri());
-                let mut resp = Response::new(full("missing authority"));
-                *resp.status_mut() = http::StatusCode::BAD_REQUEST;
-                Ok(resp)
+                Ok(bad_request("missing authority"))
             }
 
             Some(addr) => {
@@ -81,26 +83,164 @@ async fn proxy(
             }
         }
     } else {
-        let host = req.uri().host().expect("uri has no host");
-        let port = req.uri().port_u16().unwrap_or(80);
-        let addr = format!("{}:{}", host, port);
+        let authority = match target_authority(&req) {
+            Ok(authority) => authority,
+            Err(message) => {
+                debug!("bad request: {}", message);
+                return Ok(bad_request(message));
+            }
+        };
 
-        let stream = TcpStream::connect(addr).await.unwrap();
+        let default_port = match req.uri().scheme_str() {
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => 443,
+            _ => 80,
+        };
+        let port = authority.port_u16().unwrap_or(default_port);
+        let addr = format!("{}:{}", authority.host(), port);
 
-        let (mut sender, conn) = client::conn::http1::Builder::new()
+        // RFC 9112 Section 3.2.2: a proxy that forwards a request received in
+        // absolute-form MUST generate a new Host field value based on the
+        // request-target rather than forward the received Host field value.
+        let host_header = match HeaderValue::from_str(authority.as_str()) {
+            Ok(value) => value,
+            Err(_) => return Ok(bad_request("invalid authority")),
+        };
+        req.headers_mut().remove(HOST);
+        req.headers_mut().insert(HOST, host_header);
+
+        // Forward an origin-form request-target to the origin server.
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .filter(|pq| !pq.is_empty())
+            .unwrap_or("/");
+        let origin_form: http::Uri = match path_and_query.parse() {
+            Ok(uri) => uri,
+            Err(_) => return Ok(bad_request("invalid request target")),
+        };
+        *req.uri_mut() = origin_form;
+
+        let stream = match TcpStream::connect(addr.as_str()).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                error!("Failed to connect to {}: {}", addr, err);
+                return Ok(bad_gateway("bad gateway"));
+            }
+        };
+
+        let (mut sender, conn) = match client::conn::http1::Builder::new()
             .preserve_header_case(true)
             .title_case_headers(true)
-            .handshake(stream)
-            .await?;
+            .handshake(TokioIo::new(stream))
+            .await
+        {
+            Ok(parts) => parts,
+            Err(err) => {
+                error!("Failed to handshake with {}: {:?}", addr, err);
+                return Ok(bad_gateway("bad gateway"));
+            }
+        };
         tokio::task::spawn(async move {
             if let Err(err) = conn.await {
                 error!("Connection failed: {:?}", err);
             }
         });
 
-        let resp = sender.send_request(req).await?;
+        let resp = match sender.send_request(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                error!("Failed to send request to {}: {:?}", addr, err);
+                return Ok(bad_gateway("bad gateway"));
+            }
+        };
         Ok(resp.map(|b| b.boxed()))
     }
+}
+
+fn target_authority<B>(req: &Request<B>) -> Result<Authority, &'static str> {
+    let mut host_values = req.headers().get_all(HOST).iter();
+    let host_header = match (host_values.next(), host_values.next()) {
+        (Some(_), Some(_)) => return Err("multiple Host header fields"),
+        (Some(value), None) => Some(value),
+        (None, _) => None,
+    };
+
+    // RFC 9112 Section 3.2: a server MUST respond with 400 to any HTTP/1.1
+    // request message that lacks a Host header field. HTTP/1.0 clients may
+    // omit Host when the request-target is in absolute-form.
+    if req.version() == http::Version::HTTP_11 && host_header.is_none() {
+        return Err("missing Host header field");
+    }
+
+    // Validate the Host header whenever present, even if absolute-form is used.
+    let host_authority = match host_header {
+        Some(value) => Some(parse_host_header(value)?),
+        None => None,
+    };
+
+    match req.uri().scheme_str() {
+        // absolute-form: use the authority of the request-target and ignore
+        // the received Host header for routing.
+        Some(_) => {
+            let authority = req
+                .uri()
+                .authority()
+                .ok_or("absolute-form request-target has no authority")?;
+            validate_authority(authority.clone())
+        }
+        // origin-form (or asterisk-form): reconstruct the authority from Host.
+        None => host_authority.ok_or("missing Host header field"),
+    }
+}
+
+fn parse_host_header(value: &HeaderValue) -> Result<Authority, &'static str> {
+    let value = value.to_str().map_err(|_| "invalid Host header field")?;
+    let authority = value
+        .parse::<Authority>()
+        .map_err(|_| "invalid Host header field")?;
+    validate_authority(authority)
+}
+
+fn validate_authority(authority: Authority) -> Result<Authority, &'static str> {
+    // Host = uri-host [ ":" port ] (RFC 9110 Section 7.2); userinfo is not
+    // part of a Host header field.
+    let raw = authority.as_str();
+    if raw.contains('@') {
+        return Err("invalid authority: userinfo is not allowed");
+    }
+
+    let host = authority.host();
+    if host.is_empty() || host == "[]" {
+        return Err("invalid authority: missing host");
+    }
+
+    // Authority::port() silently returns None for an invalid port, so
+    // validate the port text explicitly.
+    let rest = &raw[host.len()..];
+    if !rest.is_empty() {
+        let port = rest.strip_prefix(':').ok_or("invalid authority")?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid authority: invalid port");
+        }
+        if port.parse::<u16>().is_err() {
+            return Err("invalid authority: invalid port");
+        }
+    }
+
+    Ok(authority)
+}
+
+fn bad_request(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
+    let mut resp = Response::new(full(message));
+    *resp.status_mut() = http::StatusCode::BAD_REQUEST;
+    resp
+}
+
+fn bad_gateway(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
+    let mut resp = Response::new(full(message));
+    *resp.status_mut() = http::StatusCode::BAD_GATEWAY;
+    resp
 }
 
 fn empty() -> BoxBody<Bytes, hyper::Error> {
@@ -116,7 +256,7 @@ fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
 }
 
 async fn tunnel(
-    mut upgraded: Upgraded,
+    upgraded: Upgraded,
     addr: String,
     tunnel_addr: Option<String>,
 ) -> std::io::Result<()> {
@@ -130,7 +270,115 @@ async fn tunnel(
         None => TcpStream::connect(addr).await?,
     };
 
+    let mut upgraded = TokioIo::new(upgraded);
     tokio::io::copy_bidirectional(&mut upgraded, &mut server).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(value: &str) -> Result<Authority, &'static str> {
+        let authority: Authority = value.parse().map_err(|_| "invalid authority")?;
+        validate_authority(authority)
+    }
+
+    #[test]
+    fn validates_authority_syntax() {
+        let authority = parse("example.com").unwrap();
+        assert_eq!(authority.host(), "example.com");
+        assert_eq!(authority.port_u16(), None);
+
+        let authority = parse("example.com:8080").unwrap();
+        assert_eq!(authority.host(), "example.com");
+        assert_eq!(authority.port_u16(), Some(8080));
+
+        let authority = parse("[::1]:8080").unwrap();
+        assert_eq!(authority.host(), "[::1]");
+        assert_eq!(authority.port_u16(), Some(8080));
+
+        for value in [
+            "",
+            "user@example.com",
+            "example.com:abc",
+            "example.com:99999",
+            "example.com:",
+            "example.com:+80",
+            ":80",
+            "[]",
+        ] {
+            assert!(parse(value).is_err(), "{value:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn absolute_form_ignores_host_header() {
+        let req = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("http://origin.example:8080/path")
+            .header(HOST, "different.example:9090")
+            .body(())
+            .unwrap();
+        let authority = target_authority(&req).unwrap();
+        assert_eq!(authority.as_str(), "origin.example:8080");
+    }
+
+    #[test]
+    fn absolute_form_requires_valid_host_for_http11() {
+        let no_host = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("http://origin.example:8080/")
+            .body(())
+            .unwrap();
+        assert!(target_authority(&no_host).is_err());
+
+        let invalid_host = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("http://origin.example:8080/")
+            .header(HOST, "user@origin.example")
+            .body(())
+            .unwrap();
+        assert!(target_authority(&invalid_host).is_err());
+
+        let http10 = Request::builder()
+            .version(http::Version::HTTP_10)
+            .uri("http://origin.example:8080/")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            target_authority(&http10).unwrap().as_str(),
+            "origin.example:8080"
+        );
+    }
+
+    #[test]
+    fn origin_form_uses_validated_host_header() {
+        let req = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("/path")
+            .header(HOST, "[::1]:8080")
+            .body(())
+            .unwrap();
+        let authority = target_authority(&req).unwrap();
+        assert_eq!(authority.host(), "[::1]");
+        assert_eq!(authority.port_u16(), Some(8080));
+
+        let missing = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("/path")
+            .body(())
+            .unwrap();
+        assert!(target_authority(&missing).is_err());
+
+        let multiple = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("/path")
+            .header(HOST, "example.com")
+            .header(HOST, "example.org")
+            .body(())
+            .unwrap();
+        assert!(target_authority(&multiple).is_err());
+    }
 }

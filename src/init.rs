@@ -1,14 +1,13 @@
 use tracing_subscriber::{
     filter::{EnvFilter, LevelFilter},
     fmt,
-    subscribe::CollectExt,
-    util::SubscriberInitExt,
+    prelude::*,
 };
 
 pub fn init() {
     tracing_subscriber::registry()
         .with(
-            fmt::subscriber()
+            fmt::layer()
                 // .with_target(false)
                 // .with_file(true)
                 .with_line_number(true)

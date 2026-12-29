@@ -1,8 +1,8 @@
 [package]
 name = "bubble"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Yuntao Wang <ytcoode@gmail.com>"]
-edition = "2021"
+edition = "2024"
 description = "A Rust-based versatile proxy server that supports SOCKS5, HTTP, and HTTPS protocols, providing fast, efficient, and secure Internet access."
 license = "MIT"
 
@@ -11,9 +11,10 @@ anyhow = "1.0.70"
 bytes = "1.4.0"
 clap = { version = "4.1.14", features = ["derive"] }
 color-print = "0.3.4"
-http = "0.2.9"
+http = "1.6.0"
 http-body-util = "0.1.0-rc.2"
-hyper = { git = "https://github.com/hyperium/hyper.git", features = ["full"] }
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1.26.0", features = ["full"] }
-tracing = { git = "https://github.com/tokio-rs/tracing.git" }
-tracing-subscriber = { git = "https://github.com/tokio-rs/tracing.git", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
