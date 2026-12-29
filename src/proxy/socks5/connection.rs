@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use anyhow::{anyhow, bail, ensure, Context};
+use anyhow::{Context, anyhow, bail, ensure};
 
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
@@ -11,6 +11,10 @@ use tracing::{debug, info, warn};
 use super::util;
 
 const VERSION: u8 = 0x05;
+const CMD_CONNECT: u8 = 0x01;
+const ATYP_IP_V4_ADDR: u8 = 0x01;
+const ATYP_DOMAINNAME: u8 = 0x03;
+const ATYP_IP_V6_ADDR: u8 = 0x04;
 
 pub async fn process(mut socket: TcpStream) {
     let addrs = util::tcp_stream_addrs(&socket, false);
@@ -161,11 +165,6 @@ async fn authenticate_using_username_password(socket: &mut TcpStream) -> anyhow:
 
 async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
     // TODO minimize the number of system calls
-    const CMD_CONNECT: u8 = 0x01;
-
-    const ATYP_IP_V4_ADDR: u8 = 0x01;
-    const ATYP_IP_V6_ADDR: u8 = 0x04;
-    const ATYP_DOMAINNAME: u8 = 0x03;
 
     // +----+-----+-------+------+----------+----------+
     // |VER | CMD |  RSV  | ATYP | DST.ADDR | DST.PORT |
@@ -284,41 +283,12 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
         .await
         .context("connect: socket2.connect")?;
 
-    // +----+-----+-------+------+----------+----------+
-    // |VER | REP |  RSV  | ATYP | BND.ADDR | BND.PORT |
-    // +----+-----+-------+------+----------+----------+
-    // | 1  |  1  | X'00' |  1   | Variable |    2     |
-    // +----+-----+-------+------+----------+----------+
-
-    buf[0] = VERSION;
-    buf[1] = 0x00;
-    buf[2] = 0x00;
-
     let local_addr = socket2
         .local_addr()
         .context("connect: socket2.local_addr")?;
 
-    let reply = match local_addr {
-        SocketAddr::V4(a) => {
-            let ip = a.ip().octets();
-            let port = a.port().to_ne_bytes();
-
-            buf[3] = ATYP_IP_V4_ADDR;
-            buf[4..8].copy_from_slice(&ip);
-            buf[8..10].copy_from_slice(&port);
-            &buf[..10]
-        }
-
-        SocketAddr::V6(a) => {
-            let ip = a.ip().octets();
-            let port = a.port().to_ne_bytes();
-
-            buf[3] = ATYP_IP_V6_ADDR;
-            buf[4..20].copy_from_slice(&ip);
-            buf[20..22].copy_from_slice(&port);
-            &buf[..22]
-        }
-    };
+    let (reply_buf, reply_len) = encode_connect_reply(local_addr);
+    let reply = &reply_buf[..reply_len];
 
     socket
         .write_all(reply)
@@ -332,4 +302,78 @@ async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
     );
 
     Ok(socket2)
+}
+
+/// Encode the SOCKS5 reply for a successful CONNECT request.
+///
+/// RFC 1928 (SOCKS Protocol Version 5), "Replies":
+///
+/// ```text
+/// +----+-----+-------+------+----------+----------+
+/// |VER | REP |  RSV  | ATYP | BND.ADDR | BND.PORT |
+/// +----+-----+-------+------+----------+----------+
+/// | 1  |  1  | X'00' |  1   | Variable |    2     |
+/// +----+-----+-------+------+----------+----------+
+///
+///   o  BND.PORT       server bound port in network octet order
+/// ```
+///
+/// `BND.PORT` MUST be written in network byte order (big-endian). Do not use
+/// `to_ne_bytes()` here: on little-endian hosts it swaps the two port bytes,
+/// so a conforming client would decode the wrong port.
+fn encode_connect_reply(local_addr: SocketAddr) -> ([u8; 22], usize) {
+    let mut buf = [0u8; 22];
+    buf[0] = VERSION;
+    buf[1] = 0x00;
+    buf[2] = 0x00;
+
+    match local_addr {
+        SocketAddr::V4(a) => {
+            let ip = a.ip().octets();
+            // RFC 1928: BND.PORT is in network octet order.
+            let port = a.port().to_be_bytes();
+
+            buf[3] = ATYP_IP_V4_ADDR;
+            buf[4..8].copy_from_slice(&ip);
+            buf[8..10].copy_from_slice(&port);
+            (buf, 10)
+        }
+
+        SocketAddr::V6(a) => {
+            let ip = a.ip().octets();
+            // RFC 1928: BND.PORT is in network octet order.
+            let port = a.port().to_be_bytes();
+
+            buf[3] = ATYP_IP_V6_ADDR;
+            buf[4..20].copy_from_slice(&ip);
+            buf[20..22].copy_from_slice(&port);
+            (buf, 22)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn connect_reply_encodes_bnd_port_in_network_byte_order() {
+        // 0x306e distinguishes big-endian (30 6e) from little-endian (6e 30).
+        let port = 0x306e;
+
+        let (reply, len) =
+            encode_connect_reply(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port)));
+        assert_eq!(len, 10);
+        assert_eq!(
+            &reply[..len],
+            &[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x30, 0x6e]
+        );
+
+        let (reply, len) = encode_connect_reply(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+        assert_eq!(len, 22);
+        assert_eq!(&reply[0..4], &[0x05, 0x00, 0x00, 0x04]);
+        assert_eq!(&reply[4..20], &Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(&reply[20..22], &[0x30, 0x6e]);
+    }
 }
