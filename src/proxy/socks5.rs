@@ -1,11 +1,14 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use tokio::{
     net::{TcpListener, TcpSocket},
+    sync::Semaphore,
     time,
 };
-use tracing::error;
+use tracing::{error, warn};
+
+use super::Config;
 
 mod connection;
 mod util;
@@ -13,7 +16,7 @@ mod util;
 // https://www.rfc-editor.org/rfc/rfc1928
 // https://www.rfc-editor.org/rfc/rfc1929
 
-pub async fn start(addr: SocketAddr) -> anyhow::Result<()> {
+pub async fn start(addr: SocketAddr, config: Config) -> anyhow::Result<()> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4().context("create IPv4 socket")
     } else {
@@ -38,14 +41,30 @@ pub async fn start(addr: SocketAddr) -> anyhow::Result<()> {
         .with_context(|| format!("listen on {addr} for SOCKS5 proxy"))?;
     tracing::info!("SOCKS5 proxy listening on {addr}");
 
+    let semaphore = Arc::new(Semaphore::new(config.max_connections));
+
     loop {
         match listener.accept().await {
             Err(e) => {
                 error!("listener.accept: {:?}", e);
                 time::sleep(Duration::from_secs(1)).await;
             }
-            Ok((socket, _)) => {
-                tokio::spawn(connection::process(socket));
+            Ok((socket, peer_addr)) => {
+                let permit = match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        warn!(
+                            "SOCKS5 connection limit ({}) reached, rejecting {}",
+                            config.max_connections, peer_addr
+                        );
+                        drop(socket);
+                        continue;
+                    }
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    connection::process(socket, config).await;
+                });
             }
         }
     }

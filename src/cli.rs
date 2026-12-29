@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing::debug;
@@ -10,8 +11,50 @@ mod help;
 pub struct Cli {
     #[command(flatten)]
     pub proxy: Proxy,
+
+    #[command(flatten)]
+    pub limits: Limits,
     // #[command(flatten)]
     // pub auth: Auth,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct Limits {
+    /// Timeout in seconds for SOCKS5/Tunnel handshake reads and HTTP request headers
+    #[arg(long, value_name = "SECONDS", default_value = "10", value_parser = parse_seconds)]
+    pub handshake_timeout: Duration,
+
+    /// Timeout in seconds for DNS resolution and connecting to an upstream server
+    #[arg(long, value_name = "SECONDS", default_value = "10", value_parser = parse_seconds)]
+    pub connect_timeout: Duration,
+
+    /// Timeout in seconds for waiting for an upstream HTTP response
+    #[arg(long, value_name = "SECONDS", default_value = "30", value_parser = parse_seconds)]
+    pub response_timeout: Duration,
+
+    /// Maximum number of concurrent connections accepted by each proxy service
+    #[arg(long, value_name = "COUNT", default_value = "1024", value_parser = parse_max_connections)]
+    pub max_connections: usize,
+}
+
+fn parse_seconds(value: &str) -> Result<Duration, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid number of seconds: {value}"))?;
+    if seconds == 0 {
+        return Err("timeout must be greater than 0 seconds".to_string());
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+fn parse_max_connections(value: &str) -> Result<usize, String> {
+    let count: usize = value
+        .parse()
+        .map_err(|_| format!("invalid connection count: {value}"))?;
+    if count == 0 {
+        return Err("max connections must be greater than 0".to_string());
+    }
+    Ok(count)
 }
 
 #[derive(clap::Args, Debug)]
@@ -127,5 +170,45 @@ mod tests {
         assert!(Cli::try_parse_from(["bubble", "--socks5", "--socks5-ip=not-an-ip"]).is_err());
         assert!(Cli::try_parse_from(["bubble", "--http", "--http-ip=not-an-ip"]).is_err());
         assert!(Cli::try_parse_from(["bubble", "--tunnel", "--tunnel-ip=not-an-ip"]).is_err());
+    }
+
+    #[test]
+    fn parses_default_and_custom_limits() {
+        let cli = Cli::try_parse_from(["bubble", "--socks5"]).unwrap();
+        assert_eq!(cli.limits.handshake_timeout, Duration::from_secs(10));
+        assert_eq!(cli.limits.connect_timeout, Duration::from_secs(10));
+        assert_eq!(cli.limits.response_timeout, Duration::from_secs(30));
+        assert_eq!(cli.limits.max_connections, 1024);
+
+        let cli = Cli::try_parse_from([
+            "bubble",
+            "--socks5",
+            "--handshake-timeout=2",
+            "--connect-timeout=3",
+            "--response-timeout=4",
+            "--max-connections=5",
+        ])
+        .unwrap();
+        assert_eq!(cli.limits.handshake_timeout, Duration::from_secs(2));
+        assert_eq!(cli.limits.connect_timeout, Duration::from_secs(3));
+        assert_eq!(cli.limits.response_timeout, Duration::from_secs(4));
+        assert_eq!(cli.limits.max_connections, 5);
+    }
+
+    #[test]
+    fn rejects_invalid_limits() {
+        for args in [
+            ["bubble", "--socks5", "--handshake-timeout=0"],
+            ["bubble", "--socks5", "--connect-timeout=0"],
+            ["bubble", "--socks5", "--response-timeout=0"],
+            ["bubble", "--socks5", "--max-connections=0"],
+            ["bubble", "--socks5", "--handshake-timeout=abc"],
+            ["bubble", "--socks5", "--max-connections=abc"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "{args:?} should be rejected"
+            );
+        }
     }
 }

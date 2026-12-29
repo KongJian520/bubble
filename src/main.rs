@@ -27,21 +27,27 @@ async fn main() -> ExitCode {
 
 async fn run(cli: cli::Cli) -> anyhow::Result<()> {
     let mut services = JoinSet::new();
+    let config = proxy::Config {
+        handshake_timeout: cli.limits.handshake_timeout,
+        connect_timeout: cli.limits.connect_timeout,
+        response_timeout: cli.limits.response_timeout,
+        max_connections: cli.limits.max_connections,
+    };
 
     if cli.proxy.socks5.enabled {
         let addr = SocketAddr::new(cli.proxy.socks5.ip, cli.proxy.socks5.port);
-        services.spawn(proxy::socks5::start(addr));
+        services.spawn(proxy::socks5::start(addr, config));
     }
 
     if cli.proxy.http.enabled {
         let addr = SocketAddr::new(cli.proxy.http.ip, cli.proxy.http.port);
         let tunnel_addr = cli.proxy.http.tunnel_addr;
-        services.spawn(proxy::http::start(addr, tunnel_addr));
+        services.spawn(proxy::http::start(addr, tunnel_addr, config));
     }
 
     if cli.proxy.tunnel.enabled {
         let addr = SocketAddr::new(cli.proxy.tunnel.ip, cli.proxy.tunnel.port);
-        services.spawn(proxy::tunnel::start(addr));
+        services.spawn(proxy::tunnel::start(addr, config));
     }
 
     tokio::select! {

@@ -9,6 +9,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
+use super::super::Config;
 use super::util;
 
 const VERSION: u8 = 0x05;
@@ -28,19 +29,26 @@ const REP_TTL_EXPIRED: u8 = 0x06;
 const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
-pub async fn process(mut socket: TcpStream) {
+pub async fn process(mut socket: TcpStream, config: Config) {
     let addrs = util::tcp_stream_addrs(&socket, false);
     // debug!("{}: new connection", addrs);
 
-    match handle(&mut socket).await {
+    match handle(&mut socket, config).await {
         Err(e) => warn!("{addrs} - error: {e:?}"),
         Ok((tx, rx)) => info!("{} - sent: {tx}, received: {rx}", addrs),
     }
 }
 
-async fn handle(socket: &mut TcpStream) -> anyhow::Result<(u64, u64)> {
-    authenticate(socket).await?;
-    let mut socket2 = connect(socket).await?;
+async fn handle(socket: &mut TcpStream, config: Config) -> anyhow::Result<(u64, u64)> {
+    match tokio::time::timeout(config.handshake_timeout, authenticate(socket)).await {
+        Ok(result) => result.context("authenticate")?,
+        Err(_) => anyhow::bail!(
+            "SOCKS5 authentication timed out after {:?}",
+            config.handshake_timeout
+        ),
+    }
+
+    let mut socket2 = connect(socket, config).await?;
 
     let r = io::copy_bidirectional(socket, &mut socket2)
         .await
@@ -175,8 +183,8 @@ async fn authenticate_using_username_password(socket: &mut TcpStream) -> anyhow:
     Ok(())
 }
 
-async fn connect(socket: &mut TcpStream) -> anyhow::Result<TcpStream> {
-    match connect_target(socket).await {
+async fn connect(socket: &mut TcpStream, config: Config) -> anyhow::Result<TcpStream> {
+    match connect_target(socket, config).await {
         Ok((socket2, local_addr)) => {
             write_reply(socket, REP_SUCCEEDED, Some(local_addr))
                 .await
@@ -222,7 +230,43 @@ impl ConnectError {
     }
 }
 
-async fn connect_target(socket: &mut TcpStream) -> Result<(TcpStream, SocketAddr), ConnectError> {
+#[derive(Debug)]
+enum Destination {
+    Addr(SocketAddr),
+    Domain(String, u16),
+}
+
+async fn connect_target(
+    socket: &mut TcpStream,
+    config: Config,
+) -> Result<(TcpStream, SocketAddr), ConnectError> {
+    let dst =
+        match tokio::time::timeout(config.handshake_timeout, read_connect_request(socket)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(ConnectError::with_reply(
+                    REP_GENERAL_FAILURE,
+                    anyhow!(
+                        "SOCKS5 request read timed out after {:?}",
+                        config.handshake_timeout
+                    ),
+                ));
+            }
+        };
+
+    match tokio::time::timeout(config.connect_timeout, dial_target(dst)).await {
+        Ok(result) => result,
+        Err(_) => Err(ConnectError::with_reply(
+            REP_TTL_EXPIRED,
+            anyhow!(
+                "SOCKS5 upstream connect timed out after {:?}",
+                config.connect_timeout
+            ),
+        )),
+    }
+}
+
+async fn read_connect_request(socket: &mut TcpStream) -> Result<Destination, ConnectError> {
     // TODO minimize the number of system calls
 
     // +----+-----+-------+------+----------+----------+
@@ -259,7 +303,7 @@ async fn connect_target(socket: &mut TcpStream) -> Result<(TcpStream, SocketAddr
         ));
     }
 
-    let dst_addr = match buf[3] {
+    let dst = match buf[3] {
         ATYP_IP_V4_ADDR => {
             let mut ip = [0; 4];
             socket
@@ -279,7 +323,7 @@ async fn connect_target(socket: &mut TcpStream) -> Result<(TcpStream, SocketAddr
                 util::tcp_stream_addrs(socket, false),
                 addr
             );
-            addr
+            Destination::Addr(addr)
         }
 
         ATYP_IP_V6_ADDR => {
@@ -301,7 +345,7 @@ async fn connect_target(socket: &mut TcpStream) -> Result<(TcpStream, SocketAddr
                 util::tcp_stream_addrs(socket, false),
                 addr
             );
-            addr
+            Destination::Addr(addr)
         }
 
         ATYP_DOMAINNAME => {
@@ -336,7 +380,26 @@ async fn connect_target(socket: &mut TcpStream) -> Result<(TcpStream, SocketAddr
                 port
             );
 
-            let iter = net::lookup_host((domain_name, port))
+            Destination::Domain(domain_name.to_string(), port)
+        }
+
+        _ => {
+            // RFC 1928, "Replies": X'08' Address type not supported.
+            return Err(ConnectError::with_reply(
+                REP_ADDRESS_TYPE_NOT_SUPPORTED,
+                anyhow!("connect: invalid ATYP: {}", buf[3]),
+            ));
+        }
+    };
+
+    Ok(dst)
+}
+
+async fn dial_target(dst: Destination) -> Result<(TcpStream, SocketAddr), ConnectError> {
+    let dst_addr = match dst {
+        Destination::Addr(addr) => addr,
+        Destination::Domain(domain_name, port) => {
+            let iter = net::lookup_host((domain_name.as_str(), port))
                 .await
                 .context("connect: lookup_host")
                 .map_err(|e| ConnectError::with_reply(REP_HOST_UNREACHABLE, e))?;
@@ -350,14 +413,6 @@ async fn connect_target(socket: &mut TcpStream) -> Result<(TcpStream, SocketAddr
             }
             addr.ok_or_else(|| anyhow!("connect: lookup_host: empty: {}:{}", domain_name, port))
                 .map_err(|e| ConnectError::with_reply(REP_HOST_UNREACHABLE, e))?
-        }
-
-        _ => {
-            // RFC 1928, "Replies": X'08' Address type not supported.
-            return Err(ConnectError::with_reply(
-                REP_ADDRESS_TYPE_NOT_SUPPORTED,
-                anyhow!("connect: invalid ATYP: {}", buf[3]),
-            ));
         }
     };
 

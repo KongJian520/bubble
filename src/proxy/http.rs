@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -10,19 +14,30 @@ use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response};
 use hyper::{body, client, server};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::AsyncWriteExt;
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time,
 };
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
-pub async fn start(addr: SocketAddr, tunnel_addr: Option<String>) -> anyhow::Result<()> {
+use super::Config;
+
+type ConnectionPermit = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
+
+pub async fn start(
+    addr: SocketAddr,
+    tunnel_addr: Option<String>,
+    config: Config,
+) -> anyhow::Result<()> {
     let l = TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind HTTP proxy on {addr}"))?;
     tracing::info!("HTTP proxy listening on {addr}");
+
+    let semaphore = Arc::new(Semaphore::new(config.max_connections));
 
     loop {
         match l.accept().await {
@@ -30,21 +45,45 @@ pub async fn start(addr: SocketAddr, tunnel_addr: Option<String>) -> anyhow::Res
                 error!("An error occurred while calling listener.accept: {}", e);
                 time::sleep(Duration::from_secs(1)).await;
             }
-            Ok((s, _)) => {
-                tokio::spawn(handle_socket(s, tunnel_addr.clone()));
+            Ok((s, peer_addr)) => {
+                let permit = match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        warn!(
+                            "HTTP connection limit ({}) reached, rejecting {}",
+                            config.max_connections, peer_addr
+                        );
+                        drop(s);
+                        continue;
+                    }
+                };
+                let tunnel_addr = tunnel_addr.clone();
+                let permit: ConnectionPermit = Arc::new(Mutex::new(Some(permit)));
+                tokio::spawn(async move {
+                    handle_socket(s, tunnel_addr, config, permit).await;
+                });
             }
         }
     }
 }
 
-async fn handle_socket(s: TcpStream, tunnel_addr: Option<String>) {
+async fn handle_socket(
+    s: TcpStream,
+    tunnel_addr: Option<String>,
+    config: Config,
+    permit: ConnectionPermit,
+) {
     if let Err(err) = server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Some(config.handshake_timeout))
         .preserve_header_case(true)
         .title_case_headers(true)
         .serve_connection(
             TokioIo::new(s),
-            service_fn(|req: Request<body::Incoming>| async {
-                proxy(req, tunnel_addr.clone()).await
+            service_fn(move |req: Request<body::Incoming>| {
+                let tunnel_addr = tunnel_addr.clone();
+                let permit = permit.clone();
+                async move { proxy(req, tunnel_addr, config, permit).await }
             }),
         )
         .with_upgrades()
@@ -57,6 +96,8 @@ async fn handle_socket(s: TcpStream, tunnel_addr: Option<String>) {
 async fn proxy(
     mut req: Request<body::Incoming>,
     tunnel_addr: Option<String>,
+    config: Config,
+    permit: ConnectionPermit,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     debug!("req: {:?}", req);
 
@@ -75,16 +116,31 @@ async fn proxy(
         // tunnel mode immediately after the response header section; ...
         // Any response other than a successful response indicates that the
         // tunnel has not yet been formed."
-        let upstream = match connect_tunnel_target(authority.as_str(), tunnel_addr.as_deref()).await
+        let upstream = match tokio::time::timeout(
+            config.connect_timeout,
+            connect_tunnel_target(authority.as_str(), tunnel_addr.as_deref()),
+        )
+        .await
         {
-            Ok(stream) => stream,
-            Err(err) => {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
                 error!("Failed to connect tunnel to {}: {}", authority, err);
+                return Ok(bad_gateway("bad gateway"));
+            }
+            Err(_) => {
+                error!(
+                    "Timed out connecting tunnel to {} after {:?}",
+                    authority, config.connect_timeout
+                );
                 return Ok(bad_gateway("bad gateway"));
             }
         };
 
         tokio::task::spawn(async move {
+            // serve_connection completes as soon as the connection is
+            // upgraded, so keep the connection-limit permit in the tunnel
+            // task for the lifetime of the tunnel.
+            let _permit = permit.lock().ok().and_then(|mut slot| slot.take());
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
                     if let Err(e) = tunnel(upgraded, upstream).await {
@@ -153,39 +209,66 @@ async fn proxy(
         });
         let req = Request::from_parts(parts, body);
 
-        let stream = match TcpStream::connect(addr.as_str()).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                error!("Failed to connect to {}: {}", addr, err);
-                return Ok(bad_gateway("bad gateway"));
-            }
-        };
+        let stream =
+            match tokio::time::timeout(config.connect_timeout, TcpStream::connect(addr.as_str()))
+                .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    error!("Failed to connect to {}: {}", addr, err);
+                    return Ok(bad_gateway("bad gateway"));
+                }
+                Err(_) => {
+                    error!(
+                        "Timed out connecting to {} after {:?}",
+                        addr, config.connect_timeout
+                    );
+                    return Ok(bad_gateway("bad gateway"));
+                }
+            };
 
-        let (mut sender, conn) = match client::conn::http1::Builder::new()
+        let handshake = client::conn::http1::Builder::new()
             .preserve_header_case(true)
             .title_case_headers(true)
-            .handshake(TokioIo::new(stream))
-            .await
+            .handshake(TokioIo::new(stream));
+        let (mut sender, conn) = match tokio::time::timeout(config.connect_timeout, handshake).await
         {
-            Ok(parts) => parts,
-            Err(err) => {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(err)) => {
                 error!("Failed to handshake with {}: {:?}", addr, err);
                 return Ok(bad_gateway("bad gateway"));
             }
+            Err(_) => {
+                error!(
+                    "Timed out handshaking with {} after {:?}",
+                    addr, config.connect_timeout
+                );
+                return Ok(bad_gateway("bad gateway"));
+            }
         };
-        tokio::task::spawn(async move {
+        let conn_task = tokio::task::spawn(async move {
             if let Err(err) = conn.await {
                 error!("Connection failed: {:?}", err);
             }
         });
 
-        let resp = match sender.send_request(req).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                error!("Failed to send request to {}: {:?}", addr, err);
-                return Ok(bad_gateway("bad gateway"));
-            }
-        };
+        let resp =
+            match tokio::time::timeout(config.response_timeout, sender.send_request(req)).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => {
+                    error!("Failed to send request to {}: {:?}", addr, err);
+                    conn_task.abort();
+                    return Ok(bad_gateway("bad gateway"));
+                }
+                Err(_) => {
+                    error!(
+                        "Timed out waiting for response from {} after {:?}",
+                        addr, config.response_timeout
+                    );
+                    conn_task.abort();
+                    return Ok(gateway_timeout("gateway timeout"));
+                }
+            };
         Ok(resp.map(|b| b.boxed()))
     }
 }
@@ -360,14 +443,23 @@ fn validate_authority(authority: Authority) -> Result<Authority, &'static str> {
 }
 
 fn bad_request(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
-    let mut resp = Response::new(full(message));
-    *resp.status_mut() = http::StatusCode::BAD_REQUEST;
-    resp
+    status_response(http::StatusCode::BAD_REQUEST, message)
 }
 
 fn bad_gateway(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
+    status_response(http::StatusCode::BAD_GATEWAY, message)
+}
+
+fn gateway_timeout(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
+    status_response(http::StatusCode::GATEWAY_TIMEOUT, message)
+}
+
+fn status_response(
+    status: http::StatusCode,
+    message: &'static str,
+) -> Response<BoxBody<Bytes, hyper::Error>> {
     let mut resp = Response::new(full(message));
-    *resp.status_mut() = http::StatusCode::BAD_GATEWAY;
+    *resp.status_mut() = status;
     resp
 }
 
