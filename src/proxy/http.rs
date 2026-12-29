@@ -1,9 +1,9 @@
 use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
-use http::HeaderValue;
 use http::header::HOST;
 use http::uri::Authority;
+use http::{HeaderName, HeaderValue};
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
@@ -112,6 +112,12 @@ async fn proxy(
         let port = authority.port_u16().unwrap_or(default_port);
         let addr = format!("{}:{}", authority.host(), port);
 
+        // RFC 9110 Section 7.6.1: remove Connection and every header field
+        // named by it, plus the other hop-by-hop and proxy-only fields, before
+        // forwarding the request. Do this before setting Host so that a
+        // "Connection: Host" option cannot remove the validated Host.
+        let hop_by_hop_names = strip_hop_by_hop_headers(req.headers_mut());
+
         // RFC 9112 Section 3.2.2: a proxy that forwards a request received in
         // absolute-form MUST generate a new Host field value based on the
         // request-target rather than forward the received Host field value.
@@ -134,6 +140,19 @@ async fn proxy(
             Err(_) => return Ok(bad_request("invalid request target")),
         };
         *req.uri_mut() = origin_form;
+
+        // RFC 9110 Section 7.6.1 also requires removing trailer fields whose
+        // names match a Connection option.
+        let (parts, body) = req.into_parts();
+        let body = body.map_frame(move |mut frame| {
+            if let Some(trailers) = frame.trailers_mut() {
+                for name in &hop_by_hop_names {
+                    trailers.remove(name);
+                }
+            }
+            frame
+        });
+        let req = Request::from_parts(parts, body);
 
         let stream = match TcpStream::connect(addr.as_str()).await {
             Ok(stream) => stream,
@@ -170,6 +189,69 @@ async fn proxy(
         };
         Ok(resp.map(|b| b.boxed()))
     }
+}
+
+const HOP_BY_HOP_HEADERS: [&str; 9] = [
+    "proxy-authenticate",
+    "proxy-authentication-info",
+    "proxy-authorization",
+    "proxy-connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Remove hop-by-hop and proxy-only header fields from a request that is
+/// about to be forwarded to an origin server.
+///
+/// RFC 9110 Section 7.6.1 ("Connection"):
+///
+/// - An intermediary MUST parse `Connection` and, for every connection-option,
+///   remove the header or trailer field(s) with the same name, then remove
+///   `Connection` itself.
+/// - Intermediaries SHOULD also remove `Proxy-Connection`, `Keep-Alive`, `TE`,
+///   `Transfer-Encoding` and `Upgrade`.
+///
+/// `Proxy-Authorization`, `Proxy-Authenticate` and
+/// `Proxy-Authentication-Info` apply only to the next inbound proxy
+/// (RFC 9110 Section 11.7) and MUST NOT leak to an origin server.
+///
+/// Returns the field names that must also be stripped from trailer fields.
+fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap) -> Vec<HeaderName> {
+    let mut names: Vec<HeaderName> = Vec::new();
+
+    for value in headers.get_all(http::header::CONNECTION) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for option in value.split(',') {
+            let option = option.trim();
+            if option.is_empty() {
+                continue;
+            }
+            if let Ok(name) = HeaderName::from_bytes(option.as_bytes())
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+    }
+
+    for name in HOP_BY_HOP_HEADERS {
+        let name = HeaderName::from_static(name);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    headers.remove(http::header::CONNECTION);
+    for name in &names {
+        headers.remove(name);
+    }
+
+    names
 }
 
 fn request_host_header<B>(req: &Request<B>) -> Result<Option<Authority>, &'static str> {
@@ -485,5 +567,78 @@ mod tests {
             .body(())
             .unwrap();
         assert!(connect_authority(&invalid_host).is_err());
+    }
+
+    #[test]
+    fn strips_hop_by_hop_and_proxy_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("origin.example"));
+        headers.insert(
+            "proxy-authorization",
+            HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
+        headers.insert("proxy-authenticate", HeaderValue::from_static("Basic"));
+        headers.insert(
+            "proxy-authentication-info",
+            HeaderValue::from_static("nextnonce=1"),
+        );
+        headers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert("te", HeaderValue::from_static("trailers"));
+        headers.insert("trailer", HeaderValue::from_static("X-Trailer"));
+        headers.insert("transfer-encoding", HeaderValue::from_static("chunked"));
+        headers.insert("upgrade", HeaderValue::from_static("websocket"));
+        headers.append(
+            http::header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Hop-Secret"),
+        );
+        headers.append(
+            http::header::CONNECTION,
+            HeaderValue::from_static("X-Hop-Second"),
+        );
+        headers.insert("x-hop-secret", HeaderValue::from_static("secret"));
+        headers.insert("x-hop-second", HeaderValue::from_static("secret2"));
+        headers.insert("x-end-to-end", HeaderValue::from_static("keep"));
+
+        let names = strip_hop_by_hop_headers(&mut headers);
+
+        assert!(headers.get(HOST).is_some());
+        assert_eq!(headers.get("x-end-to-end").unwrap(), "keep");
+
+        for name in [
+            "connection",
+            "proxy-authenticate",
+            "proxy-authentication-info",
+            "proxy-authorization",
+            "proxy-connection",
+            "keep-alive",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+            "x-hop-secret",
+            "x-hop-second",
+        ] {
+            assert!(headers.get(name).is_none(), "{name} should be removed");
+        }
+
+        for name in ["x-hop-secret", "x-hop-second", "proxy-authorization"] {
+            assert!(
+                names.contains(&HeaderName::from_static(name)),
+                "{name} should be in the trailer strip list"
+            );
+        }
+    }
+
+    #[test]
+    fn connection_can_name_host() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("origin.example"));
+        headers.insert(http::header::CONNECTION, HeaderValue::from_static("Host"));
+
+        let names = strip_hop_by_hop_headers(&mut headers);
+
+        assert!(headers.get(HOST).is_none());
+        assert!(names.contains(&HOST));
     }
 }
