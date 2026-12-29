@@ -62,26 +62,40 @@ async fn proxy(
     debug!("req: {:?}", req);
 
     if req.method() == Method::CONNECT {
-        match req.uri().authority().map(|auth| auth.to_string()) {
-            None => {
-                error!("missing authority: {}", req.uri());
-                Ok(bad_request("missing authority"))
+        let authority = match connect_authority(&req) {
+            Ok(authority) => authority,
+            Err(message) => {
+                error!("invalid CONNECT request: {}: {}", req.uri(), message);
+                return Ok(bad_request(message));
             }
+        };
 
-            Some(addr) => {
-                tokio::task::spawn(async move {
-                    match hyper::upgrade::on(req).await {
-                        Ok(upgraded) => {
-                            if let Err(e) = tunnel(upgraded, addr, tunnel_addr).await {
-                                error!("tunnel error: {}", e);
-                            };
-                        }
-                        Err(e) => error!("upgrade error: {}", e),
-                    }
-                });
-                Ok(Response::new(empty()))
+        // Connect to the tunnel destination before sending a successful
+        // response. RFC 9110 Section 9.3.6: "Any 2xx (Successful) response
+        // indicates that the sender (and all inbound proxies) will switch to
+        // tunnel mode immediately after the response header section; ...
+        // Any response other than a successful response indicates that the
+        // tunnel has not yet been formed."
+        let upstream = match connect_tunnel_target(authority.as_str(), tunnel_addr.as_deref()).await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                error!("Failed to connect tunnel to {}: {}", authority, err);
+                return Ok(bad_gateway("bad gateway"));
             }
-        }
+        };
+
+        tokio::task::spawn(async move {
+            match hyper::upgrade::on(req).await {
+                Ok(upgraded) => {
+                    if let Err(e) = tunnel(upgraded, upstream).await {
+                        error!("tunnel error: {}", e);
+                    };
+                }
+                Err(e) => error!("upgrade error: {}", e),
+            }
+        });
+        Ok(Response::new(empty()))
     } else {
         let authority = match target_authority(&req) {
             Ok(authority) => authority,
@@ -158,7 +172,7 @@ async fn proxy(
     }
 }
 
-fn target_authority<B>(req: &Request<B>) -> Result<Authority, &'static str> {
+fn request_host_header<B>(req: &Request<B>) -> Result<Option<Authority>, &'static str> {
     let mut host_values = req.headers().get_all(HOST).iter();
     let host_header = match (host_values.next(), host_values.next()) {
         (Some(_), Some(_)) => return Err("multiple Host header fields"),
@@ -173,11 +187,44 @@ fn target_authority<B>(req: &Request<B>) -> Result<Authority, &'static str> {
         return Err("missing Host header field");
     }
 
-    // Validate the Host header whenever present, even if absolute-form is used.
-    let host_authority = match host_header {
-        Some(value) => Some(parse_host_header(value)?),
-        None => None,
-    };
+    // Validate the Host header whenever present, even if it is not used for
+    // routing (absolute-form or CONNECT).
+    match host_header {
+        Some(value) => Ok(Some(parse_host_header(value)?)),
+        None => Ok(None),
+    }
+}
+
+fn connect_authority<B>(req: &Request<B>) -> Result<Authority, &'static str> {
+    // Every HTTP/1.1 request must carry exactly one valid Host header
+    // (RFC 9112 Section 3.2), even though CONNECT routing uses the
+    // request-target.
+    request_host_header(req)?;
+
+    // RFC 9112 Section 3.2.3 and RFC 9110 Section 9.3.6: CONNECT uses the
+    // authority-form request-target only: uri-host ":" port, with no scheme
+    // or path component.
+    if req.uri().scheme_str().is_some() || req.uri().path_and_query().is_some() {
+        return Err("CONNECT request-target must be in authority-form");
+    }
+
+    let authority = req.uri().authority().ok_or("missing authority")?;
+    let authority = validate_authority(authority.clone())?;
+
+    // RFC 9110 Section 9.3.6: "There is no default port; a client MUST send
+    // the port number even if the CONNECT request is based on a URI
+    // reference that contains an authority component with an elided port
+    // (Section 4.1). ... A server MUST reject a CONNECT request that targets
+    // an empty or invalid port number, typically by responding with a 400
+    // (Bad Request) status code."
+    match authority.port_u16() {
+        Some(port) if port != 0 => Ok(authority),
+        _ => Err("invalid port in CONNECT request-target"),
+    }
+}
+
+fn target_authority<B>(req: &Request<B>) -> Result<Authority, &'static str> {
+    let host_authority = request_host_header(req)?;
 
     match req.uri().scheme_str() {
         // absolute-form: use the authority of the request-target and ignore
@@ -255,21 +302,22 @@ fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Bytes, hyper::Error> {
         .boxed()
 }
 
-async fn tunnel(
-    upgraded: Upgraded,
-    addr: String,
-    tunnel_addr: Option<String>,
-) -> std::io::Result<()> {
-    let mut server = match tunnel_addr {
-        Some(a) => {
-            let mut s = TcpStream::connect(a).await?;
+async fn connect_tunnel_target(
+    addr: &str,
+    tunnel_addr: Option<&str>,
+) -> std::io::Result<TcpStream> {
+    match tunnel_addr {
+        Some(tunnel_addr) => {
+            let mut s = TcpStream::connect(tunnel_addr).await?;
             s.write_u16(addr.len() as u16).await?;
             s.write_all(addr.as_bytes()).await?;
-            s
+            Ok(s)
         }
-        None => TcpStream::connect(addr).await?,
-    };
+        None => TcpStream::connect(addr).await,
+    }
+}
 
+async fn tunnel(upgraded: Upgraded, mut server: TcpStream) -> std::io::Result<()> {
     let mut upgraded = TokioIo::new(upgraded);
     tokio::io::copy_bidirectional(&mut upgraded, &mut server).await?;
 
@@ -380,5 +428,62 @@ mod tests {
             .body(())
             .unwrap();
         assert!(target_authority(&multiple).is_err());
+    }
+
+    #[test]
+    fn connect_requires_authority_form_with_explicit_valid_port() {
+        let valid = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("example.com:443")
+            .header(HOST, "example.com")
+            .body(())
+            .unwrap();
+        let authority = connect_authority(&valid).unwrap();
+        assert_eq!(authority.as_str(), "example.com:443");
+
+        let ipv6 = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("[::1]:443")
+            .header(HOST, "[::1]:443")
+            .body(())
+            .unwrap();
+        assert_eq!(connect_authority(&ipv6).unwrap().as_str(), "[::1]:443");
+
+        for target in [
+            "example.com",     // missing port
+            "example.com:",    // empty port
+            "example.com:abc", // non-numeric port
+            "example.com:99999",
+            "example.com:0",
+            "user@example.com:443",
+            "http://example.com:443/",
+            "/path",
+        ] {
+            let req = Request::builder()
+                .version(http::Version::HTTP_11)
+                .uri(target)
+                .header(HOST, "example.com")
+                .body(())
+                .unwrap();
+            assert!(
+                connect_authority(&req).is_err(),
+                "{target:?} should be rejected"
+            );
+        }
+
+        let missing_host = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("example.com:443")
+            .body(())
+            .unwrap();
+        assert!(connect_authority(&missing_host).is_err());
+
+        let invalid_host = Request::builder()
+            .version(http::Version::HTTP_11)
+            .uri("example.com:443")
+            .header(HOST, "user@example.com")
+            .body(())
+            .unwrap();
+        assert!(connect_authority(&invalid_host).is_err());
     }
 }
