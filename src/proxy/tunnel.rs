@@ -7,7 +7,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time,
 };
-use tracing::{error, instrument};
+use tracing::{error, instrument, warn};
 
 pub async fn start<A>(addr: A)
 where
@@ -23,16 +23,20 @@ where
                 error!("An error occurred while calling listener.accept: {}", e);
                 time::sleep(Duration::from_secs(1)).await;
             }
-            Ok((s, _)) => {
-                tokio::spawn(handle_socket(s));
+            Ok((s, peer_addr)) => {
+                tokio::spawn(async move {
+                    if let Err(e) = handle_socket(s).await {
+                        warn!(%peer_addr, "tunnel connection failed: {e:?}");
+                    }
+                });
             }
         }
     }
 }
 
 #[instrument(skip(s), fields(
-    peer_addr = %s.peer_addr().unwrap(),
-    local_addr = %s.local_addr().unwrap()
+    peer_addr = ?s.peer_addr().ok(),
+    local_addr = ?s.local_addr().ok()
 ))]
 async fn handle_socket(mut s: TcpStream) -> anyhow::Result<()> {
     let len = s.read_u16().await.context("s.read_u16")? as usize;
@@ -41,7 +45,9 @@ async fn handle_socket(mut s: TcpStream) -> anyhow::Result<()> {
     s.read_exact(&mut addr).await.context("s.read_exact")?;
     let addr = std::str::from_utf8(&addr).context("from_utf8")?;
 
-    let mut server = TcpStream::connect(addr).await.context("connect")?;
+    let mut server = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect to {addr}"))?;
     io::copy_bidirectional(&mut s, &mut server)
         .await
         .context("io::copy_bidirectional")?;
