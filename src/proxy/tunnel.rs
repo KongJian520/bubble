@@ -9,13 +9,11 @@ use tokio::{
 };
 use tracing::{error, instrument, warn};
 
-pub async fn start<A>(addr: A)
-where
-    A: Into<SocketAddr>,
-{
-    let l = TcpListener::bind(addr.into())
+pub async fn start(addr: SocketAddr) -> anyhow::Result<()> {
+    let l = TcpListener::bind(addr)
         .await
-        .expect("TcpListener::bind");
+        .with_context(|| format!("bind tunnel server on {addr}"))?;
+    tracing::info!("tunnel server listening on {addr}");
 
     loop {
         match l.accept().await {

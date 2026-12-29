@@ -1,39 +1,59 @@
-use std::net::IpAddr;
+use std::net::SocketAddr;
+use std::process::ExitCode;
+
+use anyhow::Context;
 use tokio::signal;
+use tokio::task::JoinSet;
+use tracing::error;
 
 mod cli;
 mod init;
 mod proxy;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     init::init();
 
     let cli = cli::parse();
 
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!("{err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: cli::Cli) -> anyhow::Result<()> {
+    let mut services = JoinSet::new();
+
     if cli.proxy.socks5.enabled {
-        tokio::spawn(proxy::socks5::start((
-            cli.proxy.socks5.ip.parse::<IpAddr>().expect("socks5-ip"),
-            cli.proxy.socks5.port,
-        )));
+        let addr = SocketAddr::new(cli.proxy.socks5.ip, cli.proxy.socks5.port);
+        services.spawn(proxy::socks5::start(addr));
     }
 
     if cli.proxy.http.enabled {
-        tokio::spawn(proxy::http::start(
-            (
-                cli.proxy.http.ip.parse::<IpAddr>().expect("http-ip"),
-                cli.proxy.http.port,
-            ),
-            cli.proxy.http.tunnel_addr,
-        ));
+        let addr = SocketAddr::new(cli.proxy.http.ip, cli.proxy.http.port);
+        let tunnel_addr = cli.proxy.http.tunnel_addr;
+        services.spawn(proxy::http::start(addr, tunnel_addr));
     }
 
     if cli.proxy.tunnel.enabled {
-        tokio::spawn(proxy::tunnel::start((
-            cli.proxy.tunnel.ip.parse::<IpAddr>().expect("tunnel-ip"),
-            cli.proxy.tunnel.port,
-        )));
+        let addr = SocketAddr::new(cli.proxy.tunnel.ip, cli.proxy.tunnel.port);
+        services.spawn(proxy::tunnel::start(addr));
     }
 
-    signal::ctrl_c().await.expect("signal::ctrl_c");
+    tokio::select! {
+        result = services.join_next() => match result {
+            Some(Ok(Ok(()))) => anyhow::bail!("proxy service stopped unexpectedly"),
+            Some(Ok(Err(err))) => Err(err),
+            Some(Err(join_err)) => Err(join_err).context("proxy service task failed"),
+            None => anyhow::bail!("no proxy service is running"),
+        },
+        result = signal::ctrl_c() => {
+            result.context("wait for Ctrl-C")?;
+            Ok(())
+        }
+    }
 }

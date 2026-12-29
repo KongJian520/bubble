@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
+use anyhow::Context;
 use bytes::Bytes;
 use http::header::HOST;
 use http::uri::Authority;
@@ -17,13 +18,11 @@ use tokio::{
 };
 use tracing::{debug, error};
 
-pub async fn start<A>(addr: A, tunnel_addr: Option<String>)
-where
-    A: Into<SocketAddr>,
-{
-    let l = TcpListener::bind(addr.into())
+pub async fn start(addr: SocketAddr, tunnel_addr: Option<String>) -> anyhow::Result<()> {
+    let l = TcpListener::bind(addr)
         .await
-        .expect("TcpListener::bind");
+        .with_context(|| format!("bind HTTP proxy on {addr}"))?;
+    tracing::info!("HTTP proxy listening on {addr}");
 
     loop {
         match l.accept().await {

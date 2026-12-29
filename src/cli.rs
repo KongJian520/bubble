@@ -1,4 +1,4 @@
-
+use std::net::IpAddr;
 
 use clap::Parser;
 use tracing::debug;
@@ -35,7 +35,7 @@ pub struct Socks5 {
 
     /// Specify the IP address for the socks5 proxy server to listen on
     #[arg(id = "socks5-ip", long, value_name = "IP", default_value = "0.0.0.0")]
-    pub ip: String,
+    pub ip: IpAddr,
 
     /// Specify the port number for the socks5 proxy server to listen on
     #[arg(id = "socks5-port", long, value_name = "PORT", default_value_t = 1080)]
@@ -50,7 +50,7 @@ pub struct Http {
 
     /// Specify the IP address for the http proxy server to listen on
     #[arg(id = "http-ip", long, value_name = "IP", default_value = "0.0.0.0")]
-    pub ip: String,
+    pub ip: IpAddr,
 
     /// Specify the port number for the http proxy server to listen on
     #[arg(id = "http-port", long, value_name = "PORT", default_value_t = 1081)]
@@ -69,7 +69,7 @@ pub struct Tunnel {
 
     /// Specify the IP address for the tunnel server to listen on
     #[arg(id = "tunnel-ip", long, value_name = "IP", default_value = "0.0.0.0")]
-    pub ip: String,
+    pub ip: IpAddr,
 
     /// Specify the port number for the tunnel server to listen on
     #[arg(id = "tunnel-port", long, value_name = "PORT", default_value_t = 1082)]
@@ -91,4 +91,41 @@ pub fn parse() -> Cli {
     let cli = Cli::parse();
     debug!("{:#?}", cli);
     cli
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn parses_listen_ip_addresses() {
+        let cli = Cli::try_parse_from([
+            "bubble",
+            "--socks5",
+            "--socks5-ip=::1",
+            "--socks5-port=11080",
+        ])
+        .unwrap();
+        assert!(cli.proxy.socks5.enabled);
+        assert_eq!(cli.proxy.socks5.ip, "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(cli.proxy.socks5.port, 11080);
+
+        let cli = Cli::try_parse_from(["bubble", "--http"]).unwrap();
+        assert!(cli.proxy.http.enabled);
+        assert_eq!(cli.proxy.http.ip, "0.0.0.0".parse::<IpAddr>().unwrap());
+        assert_eq!(cli.proxy.http.port, 1081);
+
+        let cli = Cli::try_parse_from(["bubble", "--tunnel"]).unwrap();
+        assert!(cli.proxy.tunnel.enabled);
+        assert_eq!(cli.proxy.tunnel.ip, "0.0.0.0".parse::<IpAddr>().unwrap());
+        assert_eq!(cli.proxy.tunnel.port, 1082);
+    }
+
+    #[test]
+    fn rejects_invalid_listen_ip_address() {
+        assert!(Cli::try_parse_from(["bubble", "--socks5", "--socks5-ip=not-an-ip"]).is_err());
+        assert!(Cli::try_parse_from(["bubble", "--http", "--http-ip=not-an-ip"]).is_err());
+        assert!(Cli::try_parse_from(["bubble", "--tunnel", "--tunnel-ip=not-an-ip"]).is_err());
+    }
 }

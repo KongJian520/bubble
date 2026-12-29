@@ -1,6 +1,10 @@
 use std::{net::SocketAddr, time::Duration};
 
-use tokio::{net::TcpSocket, time};
+use anyhow::Context;
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    time,
+};
 use tracing::error;
 
 mod connection;
@@ -9,20 +13,30 @@ mod util;
 // https://www.rfc-editor.org/rfc/rfc1928
 // https://www.rfc-editor.org/rfc/rfc1929
 
-pub async fn start<A>(addr: A)
-where
-    A: Into<SocketAddr>,
-{
-    let socket = TcpSocket::new_v4().expect("TcpSocket::new_v4");
+pub async fn start(addr: SocketAddr) -> anyhow::Result<()> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4().context("create IPv4 socket")
+    } else {
+        TcpSocket::new_v6().context("create IPv6 socket")
+    }?;
 
     #[cfg(unix)]
     {
-        socket.set_reuseaddr(true).expect("socket.set_reuseaddr");
-        socket.set_reuseport(true).expect("socket.set_reuseport");
+        socket
+            .set_reuseaddr(true)
+            .context("set SO_REUSEADDR on SOCKS5 listener")?;
+        socket
+            .set_reuseport(true)
+            .context("set SO_REUSEPORT on SOCKS5 listener")?;
     }
 
-    socket.bind(addr.into()).expect("socket.bind");
-    let listener = socket.listen(1024).expect("socket.listen");
+    socket
+        .bind(addr)
+        .with_context(|| format!("bind SOCKS5 proxy on {addr}"))?;
+    let listener: TcpListener = socket
+        .listen(1024)
+        .with_context(|| format!("listen on {addr} for SOCKS5 proxy"))?;
+    tracing::info!("SOCKS5 proxy listening on {addr}");
 
     loop {
         match listener.accept().await {
