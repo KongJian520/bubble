@@ -1,0 +1,31 @@
+# Bubble TOML configuration example
+#
+# Usage:
+#   bubble --config config.example.toml
+#
+# Explicit command-line options override values in this file.
+# Sections may also be nested under [proxy], e.g. [proxy.socks5].
+
+[socks5]
+enabled = true
+ip = "127.0.0.1"
+port = 1080
+
+[http]
+enabled = true
+ip = "127.0.0.1"
+port = 1081
+# Optional: forward CONNECT tunnels through a running tunnel server
+tunnel_addr = "127.0.0.1:1082"
+
+[tunnel]
+enabled = true
+ip = "127.0.0.1"
+port = 1082
+
+[limits]
+# Timeouts are in seconds and must be greater than 0
+handshake_timeout = 10
+connect_timeout = 10
+response_timeout = 30
+max_connections = 1024

@@ -14,9 +14,15 @@ mod proxy;
 async fn main() -> ExitCode {
     init::init();
 
-    let cli = cli::parse();
+    let config = match cli::parse() {
+        Ok(config) => config,
+        Err(err) => {
+            error!("{err:?}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    match run(cli).await {
+    match run(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!("{err:?}");
@@ -25,29 +31,29 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: cli::Cli) -> anyhow::Result<()> {
+async fn run(config: cli::AppConfig) -> anyhow::Result<()> {
     let mut services = JoinSet::new();
-    let config = proxy::Config {
-        handshake_timeout: cli.limits.handshake_timeout,
-        connect_timeout: cli.limits.connect_timeout,
-        response_timeout: cli.limits.response_timeout,
-        max_connections: cli.limits.max_connections,
+    let limits = proxy::Config {
+        handshake_timeout: config.limits.handshake_timeout,
+        connect_timeout: config.limits.connect_timeout,
+        response_timeout: config.limits.response_timeout,
+        max_connections: config.limits.max_connections,
     };
 
-    if cli.proxy.socks5.enabled {
-        let addr = SocketAddr::new(cli.proxy.socks5.ip, cli.proxy.socks5.port);
-        services.spawn(proxy::socks5::start(addr, config));
+    if config.socks5.enabled {
+        let addr = SocketAddr::new(config.socks5.ip, config.socks5.port);
+        services.spawn(proxy::socks5::start(addr, limits));
     }
 
-    if cli.proxy.http.enabled {
-        let addr = SocketAddr::new(cli.proxy.http.ip, cli.proxy.http.port);
-        let tunnel_addr = cli.proxy.http.tunnel_addr;
-        services.spawn(proxy::http::start(addr, tunnel_addr, config));
+    if config.http.enabled {
+        let addr = SocketAddr::new(config.http.ip, config.http.port);
+        let tunnel_addr = config.http.tunnel_addr.clone();
+        services.spawn(proxy::http::start(addr, tunnel_addr, limits));
     }
 
-    if cli.proxy.tunnel.enabled {
-        let addr = SocketAddr::new(cli.proxy.tunnel.ip, cli.proxy.tunnel.port);
-        services.spawn(proxy::tunnel::start(addr, config));
+    if config.tunnel.enabled {
+        let addr = SocketAddr::new(config.tunnel.ip, config.tunnel.port);
+        services.spawn(proxy::tunnel::start(addr, limits));
     }
 
     tokio::select! {
