@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/bubble-banner.jpg" alt="Bubble: Ferris the crab underwater surrounded by bubbles" width="100%">
+</p>
+
 # Bubble
 
 [简体中文](README.md) | [English](README.en.md)
