@@ -3,25 +3,45 @@
 # Usage:
 #   bubble --config config.example.toml
 #
-# Explicit command-line options override values in this file.
 # Sections may also be nested under [proxy], e.g. [proxy.socks5].
+# A service can be configured once with [socks5] or as multiple listeners
+# with [[socks5]]. Entries present in the file are enabled by default;
+# add `enabled = false` to disable one.
 
-[socks5]
-enabled = true
+# Multiple SOCKS5 listeners, each with its own ip/port, auth and users.
+[[socks5]]
 ip = "127.0.0.1"
 port = 1080
+auth = "enable"
+# Inline users as a TOML table: username = "password".
+users = { alice = "change-me", bob = "p@ss:word!" }
+
+[[socks5]]
+ip = "127.0.0.1"
+port = 1081
+auth = "enable"
+# Inline users as a TOML table: username = "password".
+users = { carol = "third-secret" }
+
+[[socks5]]
+ip = "127.0.0.1"
+port = 1082
+auth = "disable"
 
 [http]
 enabled = true
 ip = "127.0.0.1"
-port = 1081
+port = 1083
+auth = "enable"
+# Quoted username keys allow characters such as '@' and '.'.
+users = { "dave@example.com" = "d@ve:secret" }
 # Optional: forward CONNECT tunnels through a running tunnel server
-tunnel_addr = "127.0.0.1:1082"
+tunnel_addr = "127.0.0.1:1084"
 
 [tunnel]
 enabled = true
 ip = "127.0.0.1"
-port = 1082
+port = 1084
 
 [limits]
 # Timeouts are in seconds and must be greater than 0

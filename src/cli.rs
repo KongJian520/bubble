@@ -1,4 +1,6 @@
 use std::{
+    fmt,
+    marker::PhantomData,
     net::{IpAddr, Ipv4Addr},
     path::Path,
     time::Duration,
@@ -6,7 +8,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use serde::Deserialize;
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer};
 use tracing::debug;
 
 mod help;
@@ -18,6 +21,19 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_RESPONSE_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    Enable,
+    Disable,
+}
+
+impl AuthMode {
+    fn is_enable(self) -> bool {
+        matches!(self, AuthMode::Enable)
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(version, about, before_help = help::BEFORE, after_help = help::AFTER)]
@@ -135,51 +151,52 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
-    pub socks5: Socks5Config,
-    pub http: HttpConfig,
-    pub tunnel: TunnelConfig,
+    pub socks5: Vec<Socks5Config>,
+    pub http: Vec<HttpConfig>,
+    pub tunnel: Vec<TunnelConfig>,
     pub limits: LimitsConfig,
 }
 
+pub type InlineUsers = Vec<(String, String)>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Socks5Config {
-    pub enabled: bool,
     pub ip: IpAddr,
     pub port: u16,
+    pub users: Option<InlineUsers>,
 }
 
 impl Default for Socks5Config {
     fn default() -> Self {
         Self {
-            enabled: false,
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: DEFAULT_SOCKS5_PORT,
+            users: None,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
-    pub enabled: bool,
     pub ip: IpAddr,
     pub port: u16,
     pub tunnel_addr: Option<String>,
+    pub users: Option<InlineUsers>,
 }
 
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: DEFAULT_HTTP_PORT,
             tunnel_addr: None,
+            users: None,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
-    pub enabled: bool,
     pub ip: IpAddr,
     pub port: u16,
 }
@@ -187,7 +204,6 @@ pub struct TunnelConfig {
 impl Default for TunnelConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: DEFAULT_TUNNEL_PORT,
         }
@@ -213,12 +229,70 @@ impl Default for LimitsConfig {
     }
 }
 
+type FileUsers = std::collections::BTreeMap<String, String>;
+
+#[derive(Debug)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<'de, T> Deserialize<'de> for OneOrMany<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OneOrManyVisitor<T>(PhantomData<T>);
+
+        impl<'de, T> Visitor<'de> for OneOrManyVisitor<T>
+        where
+            T: Deserialize<'de>,
+        {
+            type Value = OneOrMany<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a table or an array of tables")
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let values = Vec::<T>::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(OneOrMany::Many(values))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let value = T::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(OneOrMany::One(value))
+            }
+        }
+
+        deserializer.deserialize_any(OneOrManyVisitor(PhantomData))
+    }
+}
+
+impl<T> OneOrMany<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            OneOrMany::One(value) => vec![value],
+            OneOrMany::Many(values) => values,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    socks5: Option<FileSocks5>,
-    http: Option<FileHttp>,
-    tunnel: Option<FileTunnel>,
+    socks5: Option<OneOrMany<FileSocks5>>,
+    http: Option<OneOrMany<FileHttp>>,
+    tunnel: Option<OneOrMany<FileTunnel>>,
     proxy: Option<FileProxy>,
     limits: Option<FileLimits>,
 }
@@ -226,9 +300,9 @@ struct FileConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileProxy {
-    socks5: Option<FileSocks5>,
-    http: Option<FileHttp>,
-    tunnel: Option<FileTunnel>,
+    socks5: Option<OneOrMany<FileSocks5>>,
+    http: Option<OneOrMany<FileHttp>>,
+    tunnel: Option<OneOrMany<FileTunnel>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -237,6 +311,8 @@ struct FileSocks5 {
     enabled: Option<bool>,
     ip: Option<IpAddr>,
     port: Option<u16>,
+    auth: Option<AuthMode>,
+    users: Option<FileUsers>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -246,6 +322,8 @@ struct FileHttp {
     ip: Option<IpAddr>,
     port: Option<u16>,
     tunnel_addr: Option<String>,
+    auth: Option<AuthMode>,
+    users: Option<FileUsers>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -285,6 +363,28 @@ fn merge_section<T>(
     Ok(top_level.or(nested))
 }
 
+fn resolve_auth(
+    service: &str,
+    mode: Option<AuthMode>,
+    users: Option<FileUsers>,
+) -> anyhow::Result<Option<InlineUsers>> {
+    if !mode.map(AuthMode::is_enable).unwrap_or(false) {
+        return Ok(None);
+    }
+
+    let Some(users) = users else {
+        bail!(
+            "{service}: authentication is enabled but users were not specified \
+             (use users = {{ username = \"password\" }})"
+        );
+    };
+    let pairs: Vec<(String, String)> = users.into_iter().collect();
+    // Validate empty/duplicate users before any listener is started.
+    crate::auth::Authenticator::from_pairs(pairs.clone())
+        .with_context(|| format!("{service}: invalid users"))?;
+    Ok(Some(pairs))
+}
+
 impl Cli {
     pub fn into_config(self) -> anyhow::Result<AppConfig> {
         let file = match &self.config {
@@ -312,105 +412,142 @@ impl Cli {
             None => (top_socks5, top_http, top_tunnel),
         };
 
-        let socks5_default = Socks5Config::default();
-        let socks5 = Socks5Config {
-            enabled: self.proxy.socks5.enabled
-                || file_socks5
-                    .as_ref()
-                    .and_then(|config| config.enabled)
-                    .unwrap_or(false),
-            ip: self
-                .proxy
-                .socks5
-                .ip
-                .or_else(|| file_socks5.as_ref().and_then(|config| config.ip))
-                .unwrap_or(socks5_default.ip),
-            port: self
-                .proxy
-                .socks5
-                .port
-                .or_else(|| file_socks5.as_ref().and_then(|config| config.port))
-                .unwrap_or(socks5_default.port),
-        };
+        let cli_socks5 = self.proxy.socks5;
+        let cli_http = self.proxy.http;
+        let cli_tunnel = self.proxy.tunnel;
+        let cli_limits = self.limits;
 
-        let http_default = HttpConfig::default();
-        let http = HttpConfig {
-            enabled: self.proxy.http.enabled
-                || file_http
-                    .as_ref()
-                    .and_then(|config| config.enabled)
-                    .unwrap_or(false),
-            ip: self
-                .proxy
-                .http
-                .ip
-                .or_else(|| file_http.as_ref().and_then(|config| config.ip))
-                .unwrap_or(http_default.ip),
-            port: self
-                .proxy
-                .http
-                .port
-                .or_else(|| file_http.as_ref().and_then(|config| config.port))
-                .unwrap_or(http_default.port),
-            tunnel_addr: self
-                .proxy
-                .http
-                .tunnel_addr
-                .or_else(|| {
-                    file_http
-                        .as_ref()
-                        .and_then(|config| config.tunnel_addr.clone())
-                })
-                .or(http_default.tunnel_addr),
-        };
-        if http
-            .tunnel_addr
-            .as_deref()
-            .is_some_and(|addr| addr.trim().is_empty())
-        {
-            bail!("http tunnel_addr must not be empty");
+        // SOCKS5: a single [socks5] table or multiple [[socks5]] tables.
+        let mut socks5_entries = file_socks5.map(OneOrMany::into_vec).unwrap_or_default();
+        if cli_socks5.enabled && socks5_entries.is_empty() {
+            socks5_entries.push(FileSocks5::default());
+        }
+        if let Some(first) = socks5_entries.first_mut() {
+            if cli_socks5.enabled {
+                first.enabled = Some(true);
+            }
+            if cli_socks5.ip.is_some() {
+                first.ip = cli_socks5.ip;
+            }
+            if cli_socks5.port.is_some() {
+                first.port = cli_socks5.port;
+            }
+        }
+        let socks5_default = Socks5Config::default();
+        let mut socks5_configs = Vec::new();
+        for entry in socks5_entries {
+            let FileSocks5 {
+                enabled,
+                ip,
+                port,
+                auth,
+                users,
+            } = entry;
+            // Entries present in the config file are enabled by default;
+            // set `enabled = false` to disable an entry.
+            if !enabled.unwrap_or(true) {
+                continue;
+            }
+            let users = resolve_auth("socks5", auth, users)?;
+            socks5_configs.push(Socks5Config {
+                ip: ip.unwrap_or(socks5_default.ip),
+                port: port.unwrap_or(socks5_default.port),
+                users,
+            });
         }
 
+        // HTTP: a single [http] table or multiple [[http]] tables.
+        let mut http_entries = file_http.map(OneOrMany::into_vec).unwrap_or_default();
+        if cli_http.enabled && http_entries.is_empty() {
+            http_entries.push(FileHttp::default());
+        }
+        if let Some(first) = http_entries.first_mut() {
+            if cli_http.enabled {
+                first.enabled = Some(true);
+            }
+            if cli_http.ip.is_some() {
+                first.ip = cli_http.ip;
+            }
+            if cli_http.port.is_some() {
+                first.port = cli_http.port;
+            }
+            if cli_http.tunnel_addr.is_some() {
+                first.tunnel_addr = cli_http.tunnel_addr.clone();
+            }
+        }
+        let http_default = HttpConfig::default();
+        let mut http_configs = Vec::new();
+        for entry in http_entries {
+            let FileHttp {
+                enabled,
+                ip,
+                port,
+                tunnel_addr,
+                auth,
+                users,
+            } = entry;
+            if !enabled.unwrap_or(true) {
+                continue;
+            }
+            if tunnel_addr
+                .as_deref()
+                .is_some_and(|addr| addr.trim().is_empty())
+            {
+                bail!("http tunnel_addr must not be empty");
+            }
+            let users = resolve_auth("http", auth, users)?;
+            http_configs.push(HttpConfig {
+                ip: ip.unwrap_or(http_default.ip),
+                port: port.unwrap_or(http_default.port),
+                tunnel_addr: tunnel_addr.or(http_default.tunnel_addr.clone()),
+                users,
+            });
+        }
+
+        // Tunnel: a single [tunnel] table or multiple [[tunnel]] tables.
+        // Tunnel is a pure TCP relay and has no authentication setting.
+        let mut tunnel_entries = file_tunnel.map(OneOrMany::into_vec).unwrap_or_default();
+        if cli_tunnel.enabled && tunnel_entries.is_empty() {
+            tunnel_entries.push(FileTunnel::default());
+        }
+        if let Some(first) = tunnel_entries.first_mut() {
+            if cli_tunnel.enabled {
+                first.enabled = Some(true);
+            }
+            if cli_tunnel.ip.is_some() {
+                first.ip = cli_tunnel.ip;
+            }
+            if cli_tunnel.port.is_some() {
+                first.port = cli_tunnel.port;
+            }
+        }
         let tunnel_default = TunnelConfig::default();
-        let tunnel = TunnelConfig {
-            enabled: self.proxy.tunnel.enabled
-                || file_tunnel
-                    .as_ref()
-                    .and_then(|config| config.enabled)
-                    .unwrap_or(false),
-            ip: self
-                .proxy
-                .tunnel
-                .ip
-                .or_else(|| file_tunnel.as_ref().and_then(|config| config.ip))
-                .unwrap_or(tunnel_default.ip),
-            port: self
-                .proxy
-                .tunnel
-                .port
-                .or_else(|| file_tunnel.as_ref().and_then(|config| config.port))
-                .unwrap_or(tunnel_default.port),
-        };
+        let mut tunnel_configs = Vec::new();
+        for entry in tunnel_entries {
+            if !entry.enabled.unwrap_or(true) {
+                continue;
+            }
+            tunnel_configs.push(TunnelConfig {
+                ip: entry.ip.unwrap_or(tunnel_default.ip),
+                port: entry.port.unwrap_or(tunnel_default.port),
+            });
+        }
 
         let file_limits = file_limits.unwrap_or_default();
 
-        let handshake_timeout_secs = self
-            .limits
+        let handshake_timeout_secs = cli_limits
             .handshake_timeout
             .or(file_limits.handshake_timeout)
             .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT_SECS);
-        let connect_timeout_secs = self
-            .limits
+        let connect_timeout_secs = cli_limits
             .connect_timeout
             .or(file_limits.connect_timeout)
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
-        let response_timeout_secs = self
-            .limits
+        let response_timeout_secs = cli_limits
             .response_timeout
             .or(file_limits.response_timeout)
             .unwrap_or(DEFAULT_RESPONSE_TIMEOUT_SECS);
-        let max_connections = self
-            .limits
+        let max_connections = cli_limits
             .max_connections
             .or(file_limits.max_connections)
             .unwrap_or(DEFAULT_MAX_CONNECTIONS);
@@ -435,16 +572,16 @@ impl Cli {
             max_connections,
         };
 
-        if !socks5.enabled && !http.enabled && !tunnel.enabled {
+        if socks5_configs.is_empty() && http_configs.is_empty() && tunnel_configs.is_empty() {
             bail!(
                 "at least one proxy service must be enabled via --socks5/--http/--tunnel or the config file"
             );
         }
 
         Ok(AppConfig {
-            socks5,
-            http,
-            tunnel,
+            socks5: socks5_configs,
+            http: http_configs,
+            tunnel: tunnel_configs,
             limits,
         })
     }
@@ -478,16 +615,17 @@ mod tests {
         assert_eq!(args.proxy.socks5.port, Some(11080));
 
         let config = cli(&["bubble", "--http"]).into_config().unwrap();
-        assert!(config.http.enabled);
-        assert_eq!(config.http.ip, "0.0.0.0".parse::<IpAddr>().unwrap());
-        assert_eq!(config.http.port, 1081);
-        assert!(!config.socks5.enabled);
-        assert!(!config.tunnel.enabled);
+        assert_eq!(config.http.len(), 1);
+        assert_eq!(config.http[0].ip, "0.0.0.0".parse::<IpAddr>().unwrap());
+        assert_eq!(config.http[0].port, 1081);
+        assert_eq!(config.http[0].users, None);
+        assert!(config.socks5.is_empty());
+        assert!(config.tunnel.is_empty());
 
         let config = cli(&["bubble", "--tunnel"]).into_config().unwrap();
-        assert!(config.tunnel.enabled);
-        assert_eq!(config.tunnel.ip, "0.0.0.0".parse::<IpAddr>().unwrap());
-        assert_eq!(config.tunnel.port, 1082);
+        assert_eq!(config.tunnel.len(), 1);
+        assert_eq!(config.tunnel[0].ip, "0.0.0.0".parse::<IpAddr>().unwrap());
+        assert_eq!(config.tunnel[0].port, 1082);
     }
 
     #[test]
@@ -565,22 +703,22 @@ mod tests {
 
         assert_eq!(
             config.socks5,
-            Socks5Config {
-                enabled: true,
+            vec![Socks5Config {
                 ip: "127.0.0.1".parse().unwrap(),
                 port: 11080,
-            }
+                users: None,
+            }]
         );
         assert_eq!(
             config.http,
-            HttpConfig {
-                enabled: true,
+            vec![HttpConfig {
                 ip: "::1".parse().unwrap(),
                 port: 1081,
                 tunnel_addr: Some("127.0.0.1:11082".to_string()),
-            }
+                users: None,
+            }]
         );
-        assert_eq!(config.tunnel, TunnelConfig::default());
+        assert!(config.tunnel.is_empty());
         assert_eq!(
             config.limits,
             LimitsConfig {
@@ -620,12 +758,12 @@ mod tests {
         .resolve(file)
         .unwrap();
 
-        assert!(config.socks5.enabled);
-        assert_eq!(config.socks5.ip, "127.0.0.1".parse::<IpAddr>().unwrap());
-        assert_eq!(config.socks5.port, 2080);
-        assert!(!config.http.enabled);
-        assert!(config.tunnel.enabled);
-        assert_eq!(config.tunnel.port, 2082);
+        assert_eq!(config.socks5.len(), 1);
+        assert_eq!(config.socks5[0].ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(config.socks5[0].port, 2080);
+        assert!(config.http.is_empty());
+        assert_eq!(config.tunnel.len(), 1);
+        assert_eq!(config.tunnel[0].port, 2082);
         assert_eq!(config.limits.handshake_timeout, Duration::from_secs(1));
         assert_eq!(config.limits.connect_timeout, Duration::from_secs(10));
         assert_eq!(config.limits.response_timeout, Duration::from_secs(30));
@@ -650,13 +788,16 @@ mod tests {
             .resolve(file)
             .unwrap();
 
-        assert!(!config.socks5.enabled);
-        assert!(config.http.enabled);
-        assert_eq!(config.http.ip, "127.0.0.1".parse::<IpAddr>().unwrap());
-        assert_eq!(config.http.port, 3081);
-        assert_eq!(config.http.tunnel_addr, Some("127.0.0.1:3082".to_string()));
-        assert!(config.tunnel.enabled);
-        assert_eq!(config.tunnel.port, 3082);
+        assert!(config.socks5.is_empty());
+        assert_eq!(config.http.len(), 1);
+        assert_eq!(config.http[0].ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(config.http[0].port, 3081);
+        assert_eq!(
+            config.http[0].tunnel_addr,
+            Some("127.0.0.1:3082".to_string())
+        );
+        assert_eq!(config.tunnel.len(), 1);
+        assert_eq!(config.tunnel[0].port, 3082);
     }
 
     #[test]
@@ -751,9 +892,193 @@ mod tests {
             .unwrap();
         std::fs::remove_file(&path).ok();
 
-        assert!(config.http.enabled);
-        assert_eq!(config.http.ip, "127.0.0.1".parse::<IpAddr>().unwrap());
-        assert_eq!(config.http.port, 41081);
+        assert_eq!(config.http.len(), 1);
+        assert_eq!(config.http[0].ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(config.http[0].port, 41081);
         assert_eq!(config.limits.response_timeout, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn parses_per_service_auth_from_toml() {
+        let toml = r#"
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11080
+            auth = "enable"
+            users = { alice = "secret", bob = "p:ss" }
+
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11081
+            auth = "enable"
+            users = { carol = "other:pass" }
+
+            [http]
+            enabled = true
+            auth = "disable"
+        "#;
+        let file: FileConfig = toml::from_str(toml).unwrap();
+        let config = cli(&["bubble", "--config=unused.toml"])
+            .resolve(file)
+            .unwrap();
+        assert_eq!(config.socks5.len(), 2);
+        assert_eq!(
+            config.socks5[0].users,
+            Some(vec![
+                ("alice".to_string(), "secret".to_string()),
+                ("bob".to_string(), "p:ss".to_string()),
+            ])
+        );
+        assert_eq!(config.socks5[0].port, 11080);
+        assert_eq!(
+            config.socks5[1].users,
+            Some(vec![("carol".to_string(), "other:pass".to_string())])
+        );
+        assert_eq!(config.socks5[1].port, 11081);
+        assert_eq!(config.http.len(), 1);
+        assert_eq!(config.http[0].users, None);
+    }
+
+    #[test]
+    fn rejects_auth_without_users() {
+        let toml = r#"
+            [socks5]
+            enabled = true
+            auth = "enable"
+        "#;
+        let file: FileConfig = toml::from_str(toml).unwrap();
+        assert!(
+            cli(&["bubble", "--config=unused.toml"])
+                .resolve(file)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_removed_cli_auth_flags() {
+        assert!(Cli::try_parse_from(["bubble", "--socks5", "--auth-required"]).is_err());
+        assert!(Cli::try_parse_from(["bubble", "--socks5", "--auth-users=users.txt"]).is_err());
+    }
+
+    #[test]
+    fn parses_multiple_socks5_instances() {
+        let toml = r#"
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11080
+            auth = "enable"
+            users = { alice = "secret" }
+
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11081
+            auth = "disable"
+
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11082
+            auth = "enable"
+            users = { carol = "pass" }
+
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11083
+            enabled = false
+        "#;
+        let file: FileConfig = toml::from_str(toml).unwrap();
+        let config = cli(&["bubble", "--config=unused.toml"])
+            .resolve(file)
+            .unwrap();
+        assert_eq!(
+            config.socks5,
+            vec![
+                Socks5Config {
+                    ip: "127.0.0.1".parse().unwrap(),
+                    port: 11080,
+                    users: Some(vec![("alice".to_string(), "secret".to_string())]),
+                },
+                Socks5Config {
+                    ip: "127.0.0.1".parse().unwrap(),
+                    port: 11081,
+                    users: None,
+                },
+                Socks5Config {
+                    ip: "127.0.0.1".parse().unwrap(),
+                    port: 11082,
+                    users: Some(vec![("carol".to_string(), "pass".to_string())]),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_auth_values() {
+        assert!(toml::from_str::<FileConfig>("[socks5]\nauth = \"maybe\"\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[http]\nauth = \"maybe\"\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[socks5]\nauth = true\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[http]\nauth = false\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[tunnel]\nauth = \"enable\"\n").is_err());
+    }
+
+    #[test]
+    fn parses_users_table() {
+        let toml = r#"
+            [[socks5]]
+            auth = "enable"
+            users = { alice = "p@ss:w0rd!#$%&*()[]{}", bob = 'C:\path\secret' }
+
+            [[socks5]]
+            auth = "enable"
+            users = { dave = "d@ve:pass", "eve@example.com" = "eve secret" }
+        "#;
+        let file: FileConfig = toml::from_str(toml).unwrap();
+        let config = cli(&["bubble", "--config=unused.toml"])
+            .resolve(file)
+            .unwrap();
+
+        assert_eq!(config.socks5.len(), 2);
+        assert_eq!(
+            config.socks5[0].users,
+            Some(vec![
+                ("alice".to_string(), "p@ss:w0rd!#$%&*()[]{}".to_string()),
+                ("bob".to_string(), "C:\\path\\secret".to_string()),
+            ])
+        );
+        assert_eq!(
+            config.socks5[1].users,
+            Some(vec![
+                ("dave".to_string(), "d@ve:pass".to_string()),
+                ("eve@example.com".to_string(), "eve secret".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_or_invalid_user_formats() {
+        for toml in [
+            "[socks5]\nauth = \"enable\"\nusers = [\"alice:secret\"]\n",
+            "[socks5]\nauth = \"enable\"\nusers = [[\"alice\", \"secret\"]]\n",
+            "[socks5]\nauth = \"enable\"\nusers_file = \"users.txt\"\n",
+            "[auth]\nusers_file = \"users.txt\"\n",
+        ] {
+            assert!(
+                toml::from_str::<FileConfig>(toml).is_err(),
+                "{toml:?} should be rejected during parsing"
+            );
+        }
+
+        for toml in [
+            "[socks5]\nauth = \"enable\"\nusers = {}\n",
+            "[socks5]\nauth = \"enable\"\nusers = { alice = \"\" }\n",
+            "[socks5]\nauth = \"enable\"\nusers = { \"a:b\" = \"secret\" }\n",
+        ] {
+            let file: FileConfig = toml::from_str(toml).unwrap();
+            assert!(
+                cli(&["bubble", "--config=unused.toml"])
+                    .resolve(file)
+                    .is_err(),
+                "{toml:?} should be rejected during validation"
+            );
+        }
     }
 }

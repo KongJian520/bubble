@@ -1,11 +1,13 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::Context;
 use tokio::signal;
 use tokio::task::JoinSet;
 use tracing::error;
 
+mod auth;
 mod cli;
 mod init;
 mod proxy;
@@ -40,19 +42,21 @@ async fn run(config: cli::AppConfig) -> anyhow::Result<()> {
         max_connections: config.limits.max_connections,
     };
 
-    if config.socks5.enabled {
-        let addr = SocketAddr::new(config.socks5.ip, config.socks5.port);
-        services.spawn(proxy::socks5::start(addr, limits));
+    for socks5 in &config.socks5 {
+        let addr = SocketAddr::new(socks5.ip, socks5.port);
+        let auth = build_authenticator(socks5.users.as_ref())?;
+        services.spawn(proxy::socks5::start(addr, limits, auth));
     }
 
-    if config.http.enabled {
-        let addr = SocketAddr::new(config.http.ip, config.http.port);
-        let tunnel_addr = config.http.tunnel_addr.clone();
-        services.spawn(proxy::http::start(addr, tunnel_addr, limits));
+    for http in &config.http {
+        let addr = SocketAddr::new(http.ip, http.port);
+        let tunnel_addr = http.tunnel_addr.clone();
+        let auth = build_authenticator(http.users.as_ref())?;
+        services.spawn(proxy::http::start(addr, tunnel_addr, limits, auth));
     }
 
-    if config.tunnel.enabled {
-        let addr = SocketAddr::new(config.tunnel.ip, config.tunnel.port);
+    for tunnel in &config.tunnel {
+        let addr = SocketAddr::new(tunnel.ip, tunnel.port);
         services.spawn(proxy::tunnel::start(addr, limits));
     }
 
@@ -66,6 +70,22 @@ async fn run(config: cli::AppConfig) -> anyhow::Result<()> {
         result = signal::ctrl_c() => {
             result.context("wait for Ctrl-C")?;
             Ok(())
+        }
+    }
+}
+
+fn build_authenticator(
+    users: Option<&cli::InlineUsers>,
+) -> anyhow::Result<Option<Arc<auth::Authenticator>>> {
+    match users {
+        None => Ok(None),
+        Some(pairs) => {
+            let authenticator = auth::Authenticator::from_pairs(pairs.clone())?;
+            tracing::info!(
+                "authentication enabled with {} user(s) from config",
+                authenticator.user_count()
+            );
+            Ok(Some(Arc::new(authenticator)))
         }
     }
 }

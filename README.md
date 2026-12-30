@@ -66,28 +66,36 @@ bubble --config config.example.toml
 
 Precedence is:
 
-1. Explicit command-line options
+1. Explicit command-line options (single-instance CLI options override the first listener of that service)
 2. Values from the TOML file
 3. Built-in defaults
 
 A complete example is available in [`config.example.toml`](config.example.toml):
 
 ```toml
-[socks5]
-enabled = true
+# Multiple SOCKS5 listeners
+[[socks5]]
 ip = "127.0.0.1"
 port = 1080
+auth = "enable"
+users = { alice = "change-me", bob = "p@ss:word!" }
 
-[http]
-enabled = true
+[[socks5]]
 ip = "127.0.0.1"
 port = 1081
-tunnel_addr = "127.0.0.1:1082"
+auth = "enable"
+users = { carol = "third-secret" }
 
-[tunnel]
-enabled = true
+[http]
 ip = "127.0.0.1"
 port = 1082
+auth = "enable"
+users = { "dave@example.com" = "d@ve:secret" }
+tunnel_addr = "127.0.0.1:1083"
+
+[tunnel]
+ip = "127.0.0.1"
+port = 1083
 
 [limits]
 handshake_timeout = 10
@@ -98,10 +106,92 @@ max_connections = 1024
 
 Notes:
 
-- At least one of `socks5`, `http`, or `tunnel` must be enabled, either in the file or on the command line.
-- Service sections may also be written under `[proxy]`, for example `[proxy.socks5]`, `[proxy.http]`, `[proxy.tunnel]`. Defining the same section both at the top level and under `[proxy]` is rejected.
+- At least one service listener must be enabled, either in the file or on the command line.
+- A listener is identified by its `ip` and `port`. Multiple listeners must use distinct `ip:port` addresses; a duplicate address causes a bind error and startup fails with a non-zero exit code.
+- Both a single table (`[socks5]`) and an array of tables (`[[socks5]]`) are supported for `socks5`, `http`, and `tunnel`. Use `[[socks5]]` to start multiple SOCKS5 listeners, for example:
+
+  ```toml
+  [[socks5]]
+  ip = "127.0.0.1"
+  port = 1080
+  auth = "enable"
+  users = { alice = "secret" }
+
+  [[socks5]]
+  ip = "127.0.0.1"
+  port = 1081
+  auth = "disable"
+  ```
+
+- Entries present in the file are enabled by default; set `enabled = false` to disable an entry.
+- Service sections may also be written under `[proxy]`, for example `[proxy.socks5]` or `[[proxy.socks5]]`. Defining the same service both at the top level and under `[proxy]` is rejected.
+- `auth = "enable"` or `auth = "disable"` can be set under each `[socks5]` / `[[socks5]]` / `[http]` / `[[http]]` section. The tunnel service is a pure TCP relay and has no auth setting.
+- Credentials are configured inside the same service section with a TOML table:
+  - `users = { username = "password", ... }`
+
+  Different listeners can use different credentials.
+  Passwords are normal TOML strings and may contain special characters (for example `@`, `:`, `!`, `#`, spaces, or Unicode);
+  follow TOML escaping rules for `"` and `\` inside basic strings, or use TOML literal strings `'...'`.
 - Timeouts are specified in seconds and must be greater than 0.
 - Unknown fields, invalid IP addresses, invalid TOML, and missing files cause startup to fail with a non-zero exit code.
+
+# Authentication
+
+Each SOCKS5 or HTTP proxy listener can independently require username/password
+authentication. The tunnel service is a pure TCP relay and does not perform
+authentication.
+
+Configure authentication per listener in the TOML configuration file. Every listener carries its own credentials:
+
+```toml
+[[socks5]]
+ip = "127.0.0.1"
+port = 1080
+auth = "enable"
+users = { alice = "change-me", bob = "p@ss:word!" }
+
+[[socks5]]
+ip = "127.0.0.1"
+port = 1081
+auth = "enable"
+users = { carol = "third-secret" }
+
+[http]
+ip = "127.0.0.1"
+port = 1082
+auth = "enable"
+users = { "dave@example.com" = "d@ve:secret" }
+```
+
+Credential formats:
+
+- Only `users = { username = "password", ... }` is accepted: a TOML table mapping usernames to passwords. Quote the username key if it contains characters such as `@` or `.`; e.g. `{ "carol@example.com" = "secret" }`. Passwords can contain any characters allowed in a TOML string (see below).
+
+TOML credentials are always inline in the corresponding service section. The string-list form (`users = ["username:password"]`), the username/password pair array (`users = [["username", "password"]]`), the `users_file` field, boolean `auth = true/false`, and the global `[auth]` section are no longer accepted.
+
+Passwords are ordinary TOML strings, so they may contain special characters such as `:`, `@`, `!`, `#`, spaces, or Unicode. Follow TOML escaping rules for `"` and `\` inside basic strings, or use TOML literal strings `'...'` (for example `users = { bob = 'C:\path\secret' }`).
+
+Usernames must be non-empty, must not contain `:`, and passwords must be non-empty. Duplicate usernames cause startup to fail. Control characters in usernames/passwords are not recommended (HTTP Basic, RFC 7617, excludes CTL and colons in user-id).
+
+Authentication details:
+
+- **SOCKS5** uses the RFC 1928 method negotiation with the RFC 1929
+  username/password subnegotiation (`METHOD = 0x02`). Clients that do not offer
+  method `0x02` receive `05 FF` (no acceptable methods). Wrong credentials
+  receive `01 01` and the connection is closed.
+- **HTTP proxy** uses `Proxy-Authorization: Basic ...` as defined by RFC 9110
+  Section 11.7 and RFC 7617. Requests without valid credentials receive
+  `407 Proxy Authentication Required` with
+  `Proxy-Authenticate: Basic realm="bubble"`. The `Proxy-Authorization` header
+  is consumed by the proxy and is not forwarded to origin servers.
+- Passwords are never written to logs.
+- `auth = "enable" | "disable"` is evaluated per listener; if omitted, it
+  defaults to `disable`.
+- Each auth-enabled listener must have `users` in its own TOML section.
+  Invalid entries, duplicate usernames, or an empty `users` table cause startup
+  to fail with a non-zero exit code.
+- Authentication is configured only in the TOML file; the removed CLI options
+  `--auth-required` and `--auth-users` are rejected.
 
 # How to configure XXX to use a socks5 proxy server
 

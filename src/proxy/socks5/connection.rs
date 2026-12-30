@@ -1,5 +1,6 @@
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail, ensure};
 
@@ -11,12 +12,18 @@ use tracing::{debug, info, warn};
 
 use super::super::Config;
 use super::util;
+use crate::auth::Authenticator;
 
 const VERSION: u8 = 0x05;
 const CMD_CONNECT: u8 = 0x01;
 const ATYP_IP_V4_ADDR: u8 = 0x01;
 const ATYP_DOMAINNAME: u8 = 0x03;
 const ATYP_IP_V6_ADDR: u8 = 0x04;
+
+// RFC 1928, "Requests": authentication method values.
+const METHOD_NO_AUTHENTICATION_REQUIRED: u8 = 0x00;
+const METHOD_USERNAME_PASSWORD: u8 = 0x02;
+const METHOD_NO_ACCEPTABLE_METHODS: u8 = 0xff;
 
 // RFC 1928, "Replies": REP reply field values.
 const REP_SUCCEEDED: u8 = 0x00;
@@ -29,18 +36,31 @@ const REP_TTL_EXPIRED: u8 = 0x06;
 const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
-pub async fn process(mut socket: TcpStream, config: Config) {
+pub async fn process(
+    mut socket: TcpStream,
+    config: Config,
+    authenticator: Option<Arc<Authenticator>>,
+) {
     let addrs = util::tcp_stream_addrs(&socket, false);
     // debug!("{}: new connection", addrs);
 
-    match handle(&mut socket, config).await {
+    match handle(&mut socket, config, authenticator.as_deref()).await {
         Err(e) => warn!("{addrs} - error: {e:?}"),
         Ok((tx, rx)) => info!("{} - sent: {tx}, received: {rx}", addrs),
     }
 }
 
-async fn handle(socket: &mut TcpStream, config: Config) -> anyhow::Result<(u64, u64)> {
-    match tokio::time::timeout(config.handshake_timeout, authenticate(socket)).await {
+async fn handle(
+    socket: &mut TcpStream,
+    config: Config,
+    authenticator: Option<&Authenticator>,
+) -> anyhow::Result<(u64, u64)> {
+    match tokio::time::timeout(
+        config.handshake_timeout,
+        authenticate(socket, authenticator),
+    )
+    .await
+    {
         Ok(result) => result.context("authenticate")?,
         Err(_) => anyhow::bail!(
             "SOCKS5 authentication timed out after {:?}",
@@ -57,10 +77,12 @@ async fn handle(socket: &mut TcpStream, config: Config) -> anyhow::Result<(u64, 
     Ok(r)
 }
 
-async fn authenticate(socket: &mut TcpStream) -> anyhow::Result<()> {
-    const NO_AUTHENTICATION_REQUIRED: u8 = 0x00;
-    // const USERNAME_PASSWORD: u8 = 0x02;
-    const NO_ACCEPTABLE_METHODS: u8 = 0xff;
+async fn authenticate(
+    socket: &mut TcpStream,
+    authenticator: Option<&Authenticator>,
+) -> anyhow::Result<()> {
+    // RFC 1928 Section 3: client sends VER, NMETHODS, METHODS; server replies
+    // VER, METHOD (or X'FF' if none acceptable).
 
     // +----+----------+----------+
     // |VER | NMETHODS | METHODS  |
@@ -103,28 +125,39 @@ async fn authenticate(socket: &mut TcpStream) -> anyhow::Result<()> {
     // | 1  |   1    |
     // +----+--------+
 
-    if !methods.contains(&NO_AUTHENTICATION_REQUIRED) {
-        // TODO
-        socket
-            .write_all(&[VERSION, NO_ACCEPTABLE_METHODS])
-            .await
-            .context("authenticate write NO_ACCEPTABLE_METHODS")?;
-        bail!("invalid authentication method");
-    }
+    let selected_method = match authenticator {
+        // Authentication is configured: require RFC 1929 username/password.
+        Some(_) if methods.contains(&METHOD_USERNAME_PASSWORD) => METHOD_USERNAME_PASSWORD,
+        // No authentication configured: use NO AUTHENTICATION REQUIRED.
+        None if methods.contains(&METHOD_NO_AUTHENTICATION_REQUIRED) => {
+            METHOD_NO_AUTHENTICATION_REQUIRED
+        }
+        _ => {
+            socket
+                .write_all(&[VERSION, METHOD_NO_ACCEPTABLE_METHODS])
+                .await
+                .context("authenticate write NO_ACCEPTABLE_METHODS")?;
+            bail!("no acceptable SOCKS5 authentication method");
+        }
+    };
 
     socket
-        .write_all(&[VERSION, NO_AUTHENTICATION_REQUIRED])
+        .write_all(&[VERSION, selected_method])
         .await
-        .context("authenticate write NO_ACCEPTABLE_METHODS")?;
+        .with_context(|| format!("authenticate write selected method {selected_method:#04x}"))?;
 
-    // authenticate_using_username_password(socket).await?;
+    if let Some(authenticator) = authenticator {
+        authenticate_username_password(socket, authenticator).await?;
+    }
 
     Ok(())
 }
 
-#[allow(dead_code)] // TODO
-async fn authenticate_using_username_password(socket: &mut TcpStream) -> anyhow::Result<()> {
-    const VER: u8 = 1;
+async fn authenticate_username_password(
+    socket: &mut TcpStream,
+    authenticator: &Authenticator,
+) -> anyhow::Result<()> {
+    // RFC 1929: Username/Password Authentication for SOCKS V5
 
     // +----+------+----------+------+----------+
     // |VER | ULEN |  UNAME   | PLEN |  PASSWD  |
@@ -132,53 +165,66 @@ async fn authenticate_using_username_password(socket: &mut TcpStream) -> anyhow:
     // | 1  |  1   | 1 to 255 |  1   | 1 to 255 |
     // +----+------+----------+------+----------+
 
-    let mut b1 = [0; 255];
-    socket
-        .read_exact(&mut b1[..2])
-        .await
-        .context("authenticate_using_username_password: read first 2 bytes")?;
-
-    ensure!(
-        b1[0] == VER,
-        "authenticate_using_username_password: invalid VER {}",
-        b1[0]
-    );
-
-    let ulen = b1[1] as usize;
-    let uname = &mut b1[..ulen];
-    socket
-        .read_exact(uname)
-        .await
-        .context("authenticate_using_username_password: read username")?;
-
-    let plen = socket
-        .read_u8()
-        .await
-        .context("authenticate_using_username_password: read plen")? as usize;
-
-    let mut passwd = vec![0; plen];
-    socket
-        .read_exact(&mut passwd)
-        .await
-        .context("authenticate_using_username_password: read password")?;
-
-    debug!(
-        "username: {}, password: {}",
-        std::str::from_utf8(uname).unwrap(),
-        std::str::from_utf8(passwd.as_slice()).unwrap()
-    );
-
     // +----+--------+
     // |VER | STATUS |
     // +----+--------+
     // | 1  |   1    |
     // +----+--------+
 
-    let status = if uname == passwd.as_slice() { 0 } else { 1 };
+    const AUTH_VERSION: u8 = 0x01;
+    const STATUS_SUCCESS: u8 = 0x00;
+    const STATUS_FAILURE: u8 = 0x01;
+
+    let mut header = [0u8; 2];
     socket
-        .write_all(&[VER, status])
+        .read_exact(&mut header)
         .await
-        .context("authenticate_using_username_password: write replay")?;
+        .context("RFC 1929 read version/username length")?;
+
+    ensure!(
+        header[0] == AUTH_VERSION,
+        "RFC 1929 invalid authentication version: {}",
+        header[0]
+    );
+    let ulen = header[1] as usize;
+    ensure!(ulen > 0, "RFC 1929 empty username");
+
+    let mut uname = vec![0u8; ulen];
+    socket
+        .read_exact(&mut uname)
+        .await
+        .context("RFC 1929 read username")?;
+
+    let plen = socket
+        .read_u8()
+        .await
+        .context("RFC 1929 read password length")? as usize;
+    ensure!(plen > 0, "RFC 1929 empty password");
+
+    let mut passwd = vec![0; plen];
+    socket
+        .read_exact(&mut passwd)
+        .await
+        .context("RFC 1929 read password")?;
+
+    let verified = match (std::str::from_utf8(&uname), std::str::from_utf8(&passwd)) {
+        (Ok(username), Ok(password)) => authenticator.verify(username, password),
+        _ => false,
+    };
+    let status = if verified {
+        STATUS_SUCCESS
+    } else {
+        STATUS_FAILURE
+    };
+
+    socket
+        .write_all(&[AUTH_VERSION, status])
+        .await
+        .context("RFC 1929 write authentication reply")?;
+
+    if !verified {
+        bail!("SOCKS5 username/password authentication failed");
+    }
 
     Ok(())
 }

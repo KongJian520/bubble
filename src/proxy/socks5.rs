@@ -9,6 +9,7 @@ use tokio::{
 use tracing::{error, warn};
 
 use super::Config;
+use crate::auth::Authenticator;
 
 mod connection;
 mod util;
@@ -16,7 +17,11 @@ mod util;
 // https://www.rfc-editor.org/rfc/rfc1928
 // https://www.rfc-editor.org/rfc/rfc1929
 
-pub async fn start(addr: SocketAddr, config: Config) -> anyhow::Result<()> {
+pub async fn start(
+    addr: SocketAddr,
+    config: Config,
+    authenticator: Option<Arc<Authenticator>>,
+) -> anyhow::Result<()> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4().context("create IPv4 socket")
     } else {
@@ -61,9 +66,10 @@ pub async fn start(addr: SocketAddr, config: Config) -> anyhow::Result<()> {
                         continue;
                     }
                 };
+                let authenticator = authenticator.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    connection::process(socket, config).await;
+                    connection::process(socket, config, authenticator).await;
                 });
             }
         }

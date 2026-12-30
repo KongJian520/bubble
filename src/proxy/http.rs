@@ -24,6 +24,7 @@ use tokio::{
 use tracing::{debug, error, warn};
 
 use super::Config;
+use crate::auth::Authenticator;
 
 type ConnectionPermit = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
 
@@ -31,6 +32,7 @@ pub async fn start(
     addr: SocketAddr,
     tunnel_addr: Option<String>,
     config: Config,
+    authenticator: Option<Arc<Authenticator>>,
 ) -> anyhow::Result<()> {
     let l = TcpListener::bind(addr)
         .await
@@ -58,9 +60,10 @@ pub async fn start(
                     }
                 };
                 let tunnel_addr = tunnel_addr.clone();
+                let authenticator = authenticator.clone();
                 let permit: ConnectionPermit = Arc::new(Mutex::new(Some(permit)));
                 tokio::spawn(async move {
-                    handle_socket(s, tunnel_addr, config, permit).await;
+                    handle_socket(s, tunnel_addr, config, permit, authenticator).await;
                 });
             }
         }
@@ -72,6 +75,7 @@ async fn handle_socket(
     tunnel_addr: Option<String>,
     config: Config,
     permit: ConnectionPermit,
+    authenticator: Option<Arc<Authenticator>>,
 ) {
     if let Err(err) = server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -83,7 +87,8 @@ async fn handle_socket(
             service_fn(move |req: Request<body::Incoming>| {
                 let tunnel_addr = tunnel_addr.clone();
                 let permit = permit.clone();
-                async move { proxy(req, tunnel_addr, config, permit).await }
+                let authenticator = authenticator.clone();
+                async move { proxy(req, tunnel_addr, config, permit, authenticator).await }
             }),
         )
         .with_upgrades()
@@ -98,8 +103,16 @@ async fn proxy(
     tunnel_addr: Option<String>,
     config: Config,
     permit: ConnectionPermit,
+    authenticator: Option<Arc<Authenticator>>,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     debug!("req: {:?}", req);
+
+    if let Some(authenticator) = authenticator.as_deref()
+        && !authenticator.verify_basic(req.headers())
+    {
+        debug!("proxy authentication failed");
+        return Ok(proxy_authentication_required());
+    }
 
     if req.method() == Method::CONNECT {
         let authority = match connect_authority(&req) {
@@ -452,6 +465,18 @@ fn bad_gateway(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> 
 
 fn gateway_timeout(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
     status_response(http::StatusCode::GATEWAY_TIMEOUT, message)
+}
+
+fn proxy_authentication_required() -> Response<BoxBody<Bytes, hyper::Error>> {
+    let mut resp = status_response(
+        http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        "proxy authentication required",
+    );
+    resp.headers_mut().insert(
+        http::header::PROXY_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"bubble\""),
+    );
+    resp
 }
 
 fn status_response(
