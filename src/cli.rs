@@ -23,6 +23,7 @@ pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_RESPONSE_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const MAX_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -142,6 +143,11 @@ fn parse_positive_u64(value: &str) -> Result<u64, String> {
     if number == 0 {
         return Err("timeout must be greater than 0 seconds".to_string());
     }
+    if number > MAX_TIMEOUT_SECS {
+        return Err(format!(
+            "timeout must not exceed {MAX_TIMEOUT_SECS} seconds"
+        ));
+    }
     Ok(number)
 }
 
@@ -152,13 +158,22 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     if number == 0 {
         return Err("max connections must be greater than 0".to_string());
     }
+    if number > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err("max connections is too large".to_string());
+    }
     Ok(number)
 }
 
 fn parse_u64(value: &str) -> Result<u64, String> {
-    value
+    let number: u64 = value
         .parse()
-        .map_err(|_| format!("invalid number of seconds: {value}"))
+        .map_err(|_| format!("invalid number of seconds: {value}"))?;
+    if number > MAX_TIMEOUT_SECS {
+        return Err(format!(
+            "timeout must not exceed {MAX_TIMEOUT_SECS} seconds"
+        ));
+    }
+    Ok(number)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,14 +627,29 @@ impl Cli {
         if handshake_timeout_secs == 0 {
             bail!("handshake_timeout must be greater than 0 seconds");
         }
+        if handshake_timeout_secs > MAX_TIMEOUT_SECS {
+            bail!("handshake_timeout must not exceed {MAX_TIMEOUT_SECS} seconds");
+        }
         if connect_timeout_secs == 0 {
             bail!("connect_timeout must be greater than 0 seconds");
+        }
+        if connect_timeout_secs > MAX_TIMEOUT_SECS {
+            bail!("connect_timeout must not exceed {MAX_TIMEOUT_SECS} seconds");
         }
         if response_timeout_secs == 0 {
             bail!("response_timeout must be greater than 0 seconds");
         }
+        if response_timeout_secs > MAX_TIMEOUT_SECS {
+            bail!("response_timeout must not exceed {MAX_TIMEOUT_SECS} seconds");
+        }
+        if idle_timeout_secs > MAX_TIMEOUT_SECS {
+            bail!("idle_timeout must not exceed {MAX_TIMEOUT_SECS} seconds");
+        }
         if max_connections == 0 {
             bail!("max_connections must be greater than 0");
+        }
+        if max_connections > tokio::sync::Semaphore::MAX_PERMITS {
+            bail!("max_connections is too large");
         }
 
         let limits = LimitsConfig {
@@ -749,6 +779,29 @@ mod tests {
                 "{args:?} should be rejected"
             );
         }
+
+        let too_large_timeout = format!("--handshake-timeout={}", MAX_TIMEOUT_SECS + 1);
+        assert!(Cli::try_parse_from(["bubble", "--socks5", too_large_timeout.as_str()]).is_err());
+        let too_large_idle = format!("--idle-timeout={}", MAX_TIMEOUT_SECS + 1);
+        assert!(Cli::try_parse_from(["bubble", "--socks5", too_large_idle.as_str()]).is_err());
+        let too_large_connections = format!(
+            "--max-connections={}",
+            tokio::sync::Semaphore::MAX_PERMITS + 1
+        );
+        assert!(
+            Cli::try_parse_from(["bubble", "--socks5", too_large_connections.as_str()]).is_err()
+        );
+
+        let toml = format!(
+            "[socks5]\n[limits]\nhandshake_timeout = {}\n",
+            MAX_TIMEOUT_SECS + 1
+        );
+        let file: FileConfig = toml::from_str(&toml).unwrap();
+        assert!(
+            cli(&["bubble", "--config=unused.toml"])
+                .resolve(file)
+                .is_err()
+        );
     }
 
     #[test]

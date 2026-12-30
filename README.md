@@ -134,9 +134,10 @@ Notes:
   Different listeners can use different credentials.
   Passwords are normal TOML strings and may contain special characters (for example `@`, `:`, `!`, `#`, spaces, or Unicode);
   follow TOML escaping rules for `"` and `\` inside basic strings, or use TOML literal strings `'...'`.
-- Timeouts are specified in seconds. `handshake_timeout`, `connect_timeout`, and
-  `response_timeout` must be greater than 0. `idle_timeout` is the idle timeout
-  for established proxy connections; `0` disables it (default 300).
+- Timeouts are specified in seconds, from 1 to 31536000.
+  `handshake_timeout`, `connect_timeout`, and `response_timeout` must be greater
+  than 0. `idle_timeout` is the idle timeout for established proxy connections;
+  `0` disables it (default 300).
 - `idle_timeout` applies to established SOCKS5 data streams, HTTP `CONNECT`
   tunnels, and Tunnel-server forwarding.
 - Unknown fields, invalid IP addresses, invalid TOML, and missing files cause startup to fail with a non-zero exit code.
