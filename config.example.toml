@@ -1,53 +1,84 @@
-# Bubble TOML configuration example
+# Bubble 示例配置文件
 #
-# Usage:
+# 用法:
 #   bubble --config config.example.toml
 #
-# Sections may also be nested under [proxy], e.g. [proxy.socks5].
-# A service can be configured once with [socks5] or as multiple listeners
-# with [[socks5]]. Entries present in the file are enabled by default;
-# add `enabled = false` to disable one.
+# 说明:
+# - 服务节既可以写 [socks5]（单实例），也可以写 [[socks5]]（多实例数组表）。
+# - 配置文件中的条目默认启用，写 enabled = false 可以禁用。
+# - 不同监听的 ip:port 必须唯一，重复地址会在启动前报错。
+# - 命令行显式参数会覆盖对应服务的第一个监听实例。
+# - 服务节也可以放在 [proxy] 下，例如 [proxy.socks5] 或 [[proxy.socks5]]。
 
-# Multiple SOCKS5 listeners, each with its own ip/port, auth and users.
+# ==================== SOCKS5 监听示例 1 ====================
 [[socks5]]
+# 是否启用该监听；配置文件中出现时默认 true。
+enabled = true
+# 监听 IP 地址，默认 "0.0.0.0"。
 ip = "127.0.0.1"
+# 监听端口，默认 1080；同一 ip:port 不能重复。
 port = 1080
+# 是否需要用户名/密码认证："enable" 或 "disable"，默认 "disable"。
+# 开启时使用 RFC 1928 方法协商 + RFC 1929 用户名/密码认证。
 auth = "enable"
-# Inline users as a TOML table: username = "password".
+# auth = "enable" 时必填：TOML 表，格式为 用户名 = "密码"。
+# 用户名不能包含 ':'；密码支持特殊字符（: @ ! # $ % & * 空格 Unicode 等）。
 users = { alice = "change-me", bob = "p@ss:word!" }
 
+# ==================== SOCKS5 监听示例 2 ====================
+# 第二个 SOCKS5 监听，使用独立端口和独立用户集合。
 [[socks5]]
+enabled = true
 ip = "127.0.0.1"
 port = 1081
 auth = "enable"
-# Inline users as a TOML table: username = "password".
 users = { carol = "third-secret" }
 
+# ==================== SOCKS5 免认证示例 ====================
+# 第三个 SOCKS5 监听，关闭认证。
 [[socks5]]
+enabled = true
 ip = "127.0.0.1"
 port = 1082
 auth = "disable"
 
+# ==================== HTTP 代理监听示例 ====================
 [http]
+# 是否启用该监听；配置文件中出现时默认 true。
 enabled = true
+# 监听 IP 地址，默认 "0.0.0.0"。
 ip = "127.0.0.1"
+# 监听端口，默认 1081。
 port = 1083
+# 是否启用 HTTP 代理认证（Proxy-Authorization: Basic）；默认 "disable"。
+# 开启后未认证或凭据错误返回 407 Proxy Authentication Required。
 auth = "enable"
-# Quoted username keys allow characters such as '@' and '.'.
+# auth = "enable" 时必填：该监听独立使用的用户表。
 users = { "dave@example.com" = "d@ve:secret" }
-# Optional: forward CONNECT tunnels through a running tunnel server
+# 可选：HTTP CONNECT 请求通过该 Tunnel 服务转发；
+# 不配置时 HTTP 代理直接连接目标服务器。
 tunnel_addr = "127.0.0.1:1084"
 
+# ==================== Tunnel 监听示例 ====================
 [tunnel]
+# 是否启用该监听；配置文件中出现时默认 true。
 enabled = true
+# 监听 IP 地址，默认 "0.0.0.0"。
 ip = "127.0.0.1"
+# 监听端口，默认 1082。
 port = 1084
+# Tunnel 是纯 TCP 管道转发，没有 auth/users 字段。
 
+# ==================== 全局限制 ====================
 [limits]
-# Timeouts are in seconds and must be greater than 0
+# SOCKS5/Tunnel 握手读取和 HTTP 请求头读取超时，单位秒，默认 10，范围 1..=31536000。
 handshake_timeout = 10
+# DNS 解析并连接上游服务器的超时，单位秒，默认 10，范围 1..=31536000。
 connect_timeout = 10
+# 等待上游 HTTP 响应头的超时，单位秒，默认 30，范围 1..=31536000。
 response_timeout = 30
+# 每个监听实例的最大并发连接数，默认 1024，必须大于 0。
 max_connections = 1024
-# Idle timeout in seconds for established proxy connections (0 disables)
+# 已建立连接的空闲超时，单位秒，默认 300；0 表示禁用；最大 31536000。
+# 适用于 SOCKS5 数据流、HTTP CONNECT 隧道和 Tunnel 服务转发。
 idle_timeout = 300
