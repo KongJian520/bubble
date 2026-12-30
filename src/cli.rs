@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     fmt,
     marker::PhantomData,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     time::Duration,
 };
@@ -377,6 +378,44 @@ fn merge_section<T>(
     Ok(top_level.or(nested))
 }
 
+fn validate_unique_listen_addresses(
+    socks5: &[Socks5Config],
+    http: &[HttpConfig],
+    tunnel: &[TunnelConfig],
+) -> anyhow::Result<()> {
+    let mut seen: HashMap<SocketAddr, String> = HashMap::new();
+
+    let listeners = socks5
+        .iter()
+        .enumerate()
+        .map(|(index, config)| {
+            (
+                SocketAddr::new(config.ip, config.port),
+                format!("socks5[{index}]"),
+            )
+        })
+        .chain(http.iter().enumerate().map(|(index, config)| {
+            (
+                SocketAddr::new(config.ip, config.port),
+                format!("http[{index}]"),
+            )
+        }))
+        .chain(tunnel.iter().enumerate().map(|(index, config)| {
+            (
+                SocketAddr::new(config.ip, config.port),
+                format!("tunnel[{index}]"),
+            )
+        }));
+
+    for (addr, label) in listeners {
+        if let Some(previous) = seen.insert(addr, label.clone()) {
+            bail!("duplicate listen address {addr}: {previous} and {label}");
+        }
+    }
+
+    Ok(())
+}
+
 fn resolve_auth(
     service: &str,
     mode: Option<AuthMode>,
@@ -600,6 +639,8 @@ impl Cli {
                 "at least one proxy service must be enabled via --socks5/--http/--tunnel or the config file"
             );
         }
+
+        validate_unique_listen_addresses(&socks5_configs, &http_configs, &tunnel_configs)?;
 
         Ok(AppConfig {
             socks5: socks5_configs,
@@ -1059,10 +1100,12 @@ mod tests {
     fn parses_users_table() {
         let toml = r#"
             [[socks5]]
+            port = 11080
             auth = "enable"
             users = { alice = "p@ss:w0rd!#$%&*()[]{}", bob = 'C:\path\secret' }
 
             [[socks5]]
+            port = 11081
             auth = "enable"
             users = { dave = "d@ve:pass", "eve@example.com" = "eve secret" }
         "#;
@@ -1115,5 +1158,66 @@ mod tests {
                 "{toml:?} should be rejected during validation"
             );
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_listen_addresses() {
+        let duplicate_socks5 = r#"
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11080
+            auth = "enable"
+            users = { alice = "secret" }
+
+            [[socks5]]
+            ip = "127.0.0.1"
+            port = 11080
+            auth = "enable"
+            users = { bob = "secret" }
+        "#;
+        let file: FileConfig = toml::from_str(duplicate_socks5).unwrap();
+        let err = cli(&["bubble", "--config=unused.toml"])
+            .resolve(file)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate listen address 127.0.0.1:11080: socks5[0] and socks5[1]"),
+            "{err}"
+        );
+
+        let cross_service = r#"
+            [socks5]
+            ip = "127.0.0.1"
+            port = 11081
+
+            [http]
+            ip = "127.0.0.1"
+            port = 11081
+        "#;
+        let file: FileConfig = toml::from_str(cross_service).unwrap();
+        let err = cli(&["bubble", "--config=unused.toml"])
+            .resolve(file)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate listen address 127.0.0.1:11081: socks5[0] and http[0]"),
+            "{err}"
+        );
+
+        let different_ip_same_port = r#"
+            [socks5]
+            ip = "127.0.0.1"
+            port = 11082
+
+            [http]
+            ip = "127.0.0.2"
+            port = 11082
+        "#;
+        let file: FileConfig = toml::from_str(different_ip_same_port).unwrap();
+        assert!(
+            cli(&["bubble", "--config=unused.toml"])
+                .resolve(file)
+                .is_ok()
+        );
     }
 }
