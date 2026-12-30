@@ -173,11 +173,30 @@ async fn proxy(
             }
         };
 
-        let default_port = match req.uri().scheme_str() {
-            Some(scheme) if scheme.eq_ignore_ascii_case("https") => 443,
-            _ => 80,
-        };
-        let port = authority.port_u16().unwrap_or(default_port);
+        if let Some(scheme) = req.uri().scheme_str() {
+            if scheme.eq_ignore_ascii_case("https") {
+                error!("HTTPS absolute-form is not supported; use CONNECT");
+                return Ok(not_implemented(
+                    "HTTPS absolute-form is not supported; use CONNECT",
+                ));
+            }
+            if !scheme.eq_ignore_ascii_case("http") {
+                return Ok(bad_request("unsupported URI scheme"));
+            }
+        }
+
+        match apply_max_forwards(&mut req) {
+            Ok(MaxForwardsAction::Forward) => {}
+            Ok(MaxForwardsAction::RespondAsFinal) => {
+                return Ok(final_recipient_response(&req));
+            }
+            Err(message) => {
+                error!("invalid Max-Forwards header: {}", message);
+                return Ok(bad_request("invalid Max-Forwards header"));
+            }
+        }
+
+        let port = authority.port_u16().unwrap_or(80);
         let addr = format!("{}:{}", authority.host(), port);
 
         // RFC 9110 Section 7.6.1: remove Connection and every header field
@@ -296,8 +315,108 @@ async fn proxy(
                     return Ok(gateway_timeout("gateway timeout"));
                 }
             };
-        Ok(resp.map(|b| b.boxed()))
+        // RFC 9110 Section 7.6.1 applies in the response direction too:
+        // strip Connection and all hop-by-hop/proxy-only fields, and filter
+        // trailer fields named by Connection.
+        let (mut parts, body) = resp.into_parts();
+        let hop_by_hop_names = strip_hop_by_hop_headers(&mut parts.headers);
+        // RFC 9110 Section 7.6.3: an intermediary SHOULD add Via to responses
+        // as well as requests.
+        parts
+            .headers
+            .append(http::header::VIA, HeaderValue::from_static("1.1 bubble"));
+        let body = body.map_frame(move |mut frame| {
+            if let Some(trailers) = frame.trailers_mut() {
+                for name in &hop_by_hop_names {
+                    trailers.remove(name);
+                }
+            }
+            frame
+        });
+        Ok(Response::from_parts(parts, body.boxed()))
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MaxForwardsAction {
+    Forward,
+    RespondAsFinal,
+}
+
+/// Apply RFC 9110 Section 7.6.2 for TRACE and OPTIONS requests.
+fn apply_max_forwards<B>(req: &mut Request<B>) -> Result<MaxForwardsAction, &'static str> {
+    if !matches!(*req.method(), Method::OPTIONS | Method::TRACE) {
+        return Ok(MaxForwardsAction::Forward);
+    }
+
+    let mut values = req.headers().get_all(http::header::MAX_FORWARDS).iter();
+    let Some(value) = values.next() else {
+        return Ok(MaxForwardsAction::Forward);
+    };
+    if values.next().is_some() {
+        return Err("multiple Max-Forwards header fields");
+    }
+
+    let value = value
+        .to_str()
+        .map_err(|_| "invalid Max-Forwards header value")?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid Max-Forwards header value");
+    }
+    let value: u64 = value
+        .parse()
+        .map_err(|_| "invalid Max-Forwards header value")?;
+
+    if value == 0 {
+        return Ok(MaxForwardsAction::RespondAsFinal);
+    }
+
+    let next = HeaderValue::from_str(&(value - 1).to_string())
+        .map_err(|_| "invalid Max-Forwards header value")?;
+    req.headers_mut().insert(http::header::MAX_FORWARDS, next);
+    Ok(MaxForwardsAction::Forward)
+}
+
+fn final_recipient_response<B>(req: &Request<B>) -> Response<BoxBody<Bytes, hyper::Error>> {
+    match *req.method() {
+        Method::OPTIONS => {
+            let mut resp = status_response(http::StatusCode::OK, "");
+            resp.headers_mut().insert(
+                http::header::ALLOW,
+                HeaderValue::from_static(
+                    "CONNECT, DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, TRACE",
+                ),
+            );
+            resp
+        }
+        Method::TRACE => trace_response(req),
+        _ => status_response(http::StatusCode::OK, ""),
+    }
+}
+
+fn trace_response<B>(req: &Request<B>) -> Response<BoxBody<Bytes, hyper::Error>> {
+    let mut message = format!("{} {} {:?}\r\n", req.method(), req.uri(), req.version());
+    for (name, value) in req.headers() {
+        if matches!(
+            name.as_str(),
+            "authorization" | "proxy-authorization" | "cookie"
+        ) {
+            continue;
+        }
+        message.push_str(&format!(
+            "{}: {}\r\n",
+            name,
+            String::from_utf8_lossy(value.as_bytes())
+        ));
+    }
+    message.push_str("\r\n");
+
+    let mut resp = Response::new(full(message.into_bytes()));
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("message/http"),
+    );
+    resp
 }
 
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
@@ -475,6 +594,10 @@ fn bad_request(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> 
 
 fn bad_gateway(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
     status_response(http::StatusCode::BAD_GATEWAY, message)
+}
+
+fn not_implemented(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
+    status_response(http::StatusCode::NOT_IMPLEMENTED, message)
 }
 
 fn gateway_timeout(message: &'static str) -> Response<BoxBody<Bytes, hyper::Error>> {
@@ -792,5 +915,103 @@ mod tests {
 
         assert!(headers.get(HOST).is_none());
         assert!(names.contains(&HOST));
+    }
+
+    #[test]
+    fn applies_max_forwards_for_options_and_trace() {
+        let mut req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("http://example.com/")
+            .header(http::header::MAX_FORWARDS, "0")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            apply_max_forwards(&mut req),
+            Ok(MaxForwardsAction::RespondAsFinal)
+        );
+        assert_eq!(req.headers().get(http::header::MAX_FORWARDS).unwrap(), "0");
+
+        let mut req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("http://example.com/")
+            .header(http::header::MAX_FORWARDS, "2")
+            .body(())
+            .unwrap();
+        assert_eq!(apply_max_forwards(&mut req), Ok(MaxForwardsAction::Forward));
+        assert_eq!(req.headers().get(http::header::MAX_FORWARDS).unwrap(), "1");
+
+        let mut req = Request::builder()
+            .method(Method::TRACE)
+            .uri("http://example.com/")
+            .header(http::header::MAX_FORWARDS, "1")
+            .body(())
+            .unwrap();
+        assert_eq!(apply_max_forwards(&mut req), Ok(MaxForwardsAction::Forward));
+        assert_eq!(req.headers().get(http::header::MAX_FORWARDS).unwrap(), "0");
+
+        // Max-Forwards only applies to TRACE and OPTIONS; it MAY be ignored
+        // for other methods.
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("http://example.com/")
+            .header(http::header::MAX_FORWARDS, "0")
+            .body(())
+            .unwrap();
+        assert_eq!(apply_max_forwards(&mut req), Ok(MaxForwardsAction::Forward));
+        assert_eq!(req.headers().get(http::header::MAX_FORWARDS).unwrap(), "0");
+
+        let mut req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("http://example.com/")
+            .header(http::header::MAX_FORWARDS, "abc")
+            .body(())
+            .unwrap();
+        assert!(apply_max_forwards(&mut req).is_err());
+
+        let mut req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("http://example.com/")
+            .header(http::header::MAX_FORWARDS, "0")
+            .header(http::header::MAX_FORWARDS, "0")
+            .body(())
+            .unwrap();
+        assert!(apply_max_forwards(&mut req).is_err());
+    }
+
+    #[test]
+    fn final_recipient_options_and_trace_responses() {
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("http://example.com/")
+            .body(())
+            .unwrap();
+        let resp = final_recipient_response(&req);
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert!(resp.headers().contains_key(http::header::ALLOW));
+    }
+
+    #[tokio::test]
+    async fn final_recipient_trace_excludes_sensitive_headers() {
+        let req = Request::builder()
+            .method(Method::TRACE)
+            .uri("http://example.com/")
+            .header("authorization", "Bearer secret-token")
+            .header("proxy-authorization", "Basic c2VjcmV0")
+            .header("cookie", "session=secret")
+            .header("x-test", "ok")
+            .body(())
+            .unwrap();
+        let resp = trace_response(&req);
+        assert_eq!(
+            resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "message/http"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.starts_with("TRACE http://example.com/ HTTP/1.1\r\n"));
+        assert!(text.contains("x-test: ok\r\n"));
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("authorization"));
+        assert!(!text.contains("cookie"));
     }
 }

@@ -137,6 +137,8 @@ Notes:
 - Timeouts are specified in seconds. `handshake_timeout`, `connect_timeout`, and
   `response_timeout` must be greater than 0. `idle_timeout` is the idle timeout
   for established proxy connections; `0` disables it (default 300).
+- `idle_timeout` applies to established SOCKS5 data streams, HTTP `CONNECT`
+  tunnels, and Tunnel-server forwarding.
 - Unknown fields, invalid IP addresses, invalid TOML, and missing files cause startup to fail with a non-zero exit code.
 
 # Authentication
@@ -196,6 +198,26 @@ Authentication details:
   to fail with a non-zero exit code.
 - Authentication is configured only in the TOML file; the removed CLI options
   `--auth-required` and `--auth-users` are rejected.
+
+# HTTP proxy RFC behavior
+
+- Forwarded requests and responses have hop-by-hop headers stripped, including
+  every field named in `Connection`, plus `Proxy-Connection`, `Keep-Alive`,
+  `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `Proxy-Authorization`,
+  `Proxy-Authenticate`, and `Proxy-Authentication-Info` (RFC 9110 Section
+  7.6.1). Trailer fields with matching names are also filtered.
+- The proxy appends `Via: 1.1 bubble` to forwarded requests and responses
+  (RFC 9110 Section 7.6.3).
+- An absolute-form `OPTIONS http://host` with an empty path and no query is
+  forwarded as `OPTIONS *` (RFC 9112 Section 3.2.4).
+- `OPTIONS` and `TRACE` requests with `Max-Forwards` are checked and
+  decremented before forwarding; a value of `0` makes the proxy respond as the
+  final recipient without contacting an upstream (RFC 9110 Section 7.6.2).
+- HTTPS must use `CONNECT`. A non-CONNECT `https://` absolute-form request is
+  rejected with `501 Not Implemented` rather than sending plaintext to port 443.
+- The Tunnel protocol sends one status byte (`0x00` success, `0x01` failure)
+  after the tunnel server attempts to connect to the target and before raw TCP
+  forwarding starts.
 
 # How to configure XXX to use a socks5 proxy server
 
