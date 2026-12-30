@@ -49,3 +49,5 @@ handshake_timeout = 10
 connect_timeout = 10
 response_timeout = 30
 max_connections = 1024
+# Idle timeout in seconds for established proxy connections (0 disables)
+idle_timeout = 300

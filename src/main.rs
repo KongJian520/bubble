@@ -40,6 +40,7 @@ async fn run(config: cli::AppConfig) -> anyhow::Result<()> {
         connect_timeout: config.limits.connect_timeout,
         response_timeout: config.limits.response_timeout,
         max_connections: config.limits.max_connections,
+        idle_timeout: config.limits.idle_timeout,
     };
 
     for socks5 in &config.socks5 {

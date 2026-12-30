@@ -1,8 +1,8 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
-use tokio::io::{self, AsyncReadExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -10,7 +10,7 @@ use tokio::{
 };
 use tracing::{error, instrument, warn};
 
-use super::Config;
+use super::{Config, TUNNEL_STATUS_FAILURE, TUNNEL_STATUS_SUCCESS};
 
 pub async fn start(addr: SocketAddr, config: Config) -> anyhow::Result<()> {
     let l = TcpListener::bind(addr)
@@ -64,13 +64,34 @@ async fn handle_socket(mut s: TcpStream, config: Config) -> anyhow::Result<()> {
         .await
         .context("tunnel: read address timed out")?
         .context("s.read_exact")?;
-    let addr = std::str::from_utf8(&addr).context("from_utf8")?;
+    let addr = match std::str::from_utf8(&addr) {
+        Ok(addr) => addr,
+        Err(err) => {
+            let _ = s.write_all(&[TUNNEL_STATUS_FAILURE]).await;
+            return Err(anyhow::Error::new(err).context("from_utf8"));
+        }
+    };
 
-    let mut server = tokio::time::timeout(config.connect_timeout, TcpStream::connect(addr))
+    let mut server =
+        match tokio::time::timeout(config.connect_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(server)) => server,
+            Ok(Err(err)) => {
+                let _ = s.write_all(&[TUNNEL_STATUS_FAILURE]).await;
+                return Err(anyhow::Error::new(err).context(format!("connect to {addr}")));
+            }
+            Err(_) => {
+                let _ = s.write_all(&[TUNNEL_STATUS_FAILURE]).await;
+                bail!("tunnel: connect to {addr} timed out");
+            }
+        };
+
+    // Report that the target connection is established before switching the
+    // connection into raw bidirectional forwarding.
+    s.write_all(&[TUNNEL_STATUS_SUCCESS])
         .await
-        .context("tunnel: connect timed out")?
-        .with_context(|| format!("connect to {addr}"))?;
-    io::copy_bidirectional(&mut s, &mut server)
+        .context("tunnel: write success ack")?;
+
+    crate::proxy::copy_bidirectional_with_idle_timeout(&mut s, &mut server, config.idle_timeout)
         .await
         .context("io::copy_bidirectional")?;
 

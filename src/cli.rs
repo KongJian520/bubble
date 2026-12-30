@@ -21,6 +21,7 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_RESPONSE_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -127,6 +128,10 @@ pub struct LimitsArgs {
     /// Maximum number of concurrent connections accepted by each proxy service [default: 1024]
     #[arg(long, value_name = "COUNT", value_parser = parse_positive_usize)]
     pub max_connections: Option<usize>,
+
+    /// Idle timeout in seconds for established proxy connections (0 disables) [default: 300]
+    #[arg(long, value_name = "SECONDS", value_parser = parse_u64)]
+    pub idle_timeout: Option<u64>,
 }
 
 fn parse_positive_u64(value: &str) -> Result<u64, String> {
@@ -147,6 +152,12 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
         return Err("max connections must be greater than 0".to_string());
     }
     Ok(number)
+}
+
+fn parse_u64(value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid number of seconds: {value}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +227,7 @@ pub struct LimitsConfig {
     pub connect_timeout: Duration,
     pub response_timeout: Duration,
     pub max_connections: usize,
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Default for LimitsConfig {
@@ -225,6 +237,7 @@ impl Default for LimitsConfig {
             connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
             response_timeout: Duration::from_secs(DEFAULT_RESPONSE_TIMEOUT_SECS),
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            idle_timeout: Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)),
         }
     }
 }
@@ -341,6 +354,7 @@ struct FileLimits {
     connect_timeout: Option<u64>,
     response_timeout: Option<u64>,
     max_connections: Option<usize>,
+    idle_timeout: Option<u64>,
 }
 
 fn load_file_config(path: &Path) -> anyhow::Result<FileConfig> {
@@ -551,6 +565,10 @@ impl Cli {
             .max_connections
             .or(file_limits.max_connections)
             .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+        let idle_timeout_secs = cli_limits
+            .idle_timeout
+            .or(file_limits.idle_timeout)
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
 
         if handshake_timeout_secs == 0 {
             bail!("handshake_timeout must be greater than 0 seconds");
@@ -570,6 +588,11 @@ impl Cli {
             connect_timeout: Duration::from_secs(connect_timeout_secs),
             response_timeout: Duration::from_secs(response_timeout_secs),
             max_connections,
+            idle_timeout: if idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(idle_timeout_secs))
+            },
         };
 
         if socks5_configs.is_empty() && http_configs.is_empty() && tunnel_configs.is_empty() {
@@ -643,6 +666,7 @@ mod tests {
         assert_eq!(config.limits.connect_timeout, Duration::from_secs(10));
         assert_eq!(config.limits.response_timeout, Duration::from_secs(30));
         assert_eq!(config.limits.max_connections, 1024);
+        assert_eq!(config.limits.idle_timeout, Some(Duration::from_secs(300)));
 
         let config = cli(&[
             "bubble",
@@ -651,6 +675,7 @@ mod tests {
             "--connect-timeout=3",
             "--response-timeout=4",
             "--max-connections=5",
+            "--idle-timeout=6",
         ])
         .into_config()
         .unwrap();
@@ -658,6 +683,12 @@ mod tests {
         assert_eq!(config.limits.connect_timeout, Duration::from_secs(3));
         assert_eq!(config.limits.response_timeout, Duration::from_secs(4));
         assert_eq!(config.limits.max_connections, 5);
+        assert_eq!(config.limits.idle_timeout, Some(Duration::from_secs(6)));
+
+        let config = cli(&["bubble", "--socks5", "--idle-timeout=0"])
+            .into_config()
+            .unwrap();
+        assert_eq!(config.limits.idle_timeout, None);
     }
 
     #[test]
@@ -669,6 +700,8 @@ mod tests {
             ["bubble", "--socks5", "--max-connections=0"],
             ["bubble", "--socks5", "--handshake-timeout=abc"],
             ["bubble", "--socks5", "--max-connections=abc"],
+            ["bubble", "--socks5", "--idle-timeout=abc"],
+            ["bubble", "--socks5", "--idle-timeout=-1"],
         ] {
             assert!(
                 Cli::try_parse_from(args).is_err(),
@@ -695,6 +728,7 @@ mod tests {
             connect_timeout = 3
             response_timeout = 4
             max_connections = 8
+            idle_timeout = 9
         "#;
         let file: FileConfig = toml::from_str(toml).unwrap();
         let config = cli(&["bubble", "--config=unused.toml"])
@@ -726,6 +760,7 @@ mod tests {
                 connect_timeout: Duration::from_secs(3),
                 response_timeout: Duration::from_secs(4),
                 max_connections: 8,
+                idle_timeout: Some(Duration::from_secs(9)),
             }
         );
     }

@@ -30,6 +30,7 @@ Options:
       --connect-timeout <SECONDS>    Timeout in seconds for DNS resolution and connecting to an upstream server [default: 10]
       --response-timeout <SECONDS>   Timeout in seconds for waiting for an upstream HTTP response [default: 30]
       --max-connections <COUNT>      Maximum number of concurrent connections accepted by each proxy service [default: 1024]
+      --idle-timeout <SECONDS>       Idle timeout in seconds for established proxy connections (0 disables) [default: 300]
   -h, --help                         Print help
   -V, --version                      Print version
 
@@ -102,6 +103,7 @@ handshake_timeout = 10
 connect_timeout = 10
 response_timeout = 30
 max_connections = 1024
+idle_timeout = 300
 ```
 
 Notes:
@@ -132,7 +134,9 @@ Notes:
   Different listeners can use different credentials.
   Passwords are normal TOML strings and may contain special characters (for example `@`, `:`, `!`, `#`, spaces, or Unicode);
   follow TOML escaping rules for `"` and `\` inside basic strings, or use TOML literal strings `'...'`.
-- Timeouts are specified in seconds and must be greater than 0.
+- Timeouts are specified in seconds. `handshake_timeout`, `connect_timeout`, and
+  `response_timeout` must be greater than 0. `idle_timeout` is the idle timeout
+  for established proxy connections; `0` disables it (default 300).
 - Unknown fields, invalid IP addresses, invalid TOML, and missing files cause startup to fail with a non-zero exit code.
 
 # Authentication

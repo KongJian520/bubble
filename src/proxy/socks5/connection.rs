@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow, bail, ensure};
 
 use tokio::{
-    io::{self, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{self, TcpSocket, TcpStream},
 };
 use tracing::{debug, info, warn};
@@ -70,9 +70,13 @@ async fn handle(
 
     let mut socket2 = connect(socket, config).await?;
 
-    let r = io::copy_bidirectional(socket, &mut socket2)
-        .await
-        .context("io::copy_bidirectional")?;
+    let r = crate::proxy::copy_bidirectional_with_idle_timeout(
+        socket,
+        &mut socket2,
+        config.idle_timeout,
+    )
+    .await
+    .context("io::copy_bidirectional")?;
 
     Ok(r)
 }

@@ -15,7 +15,7 @@ use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response};
 use hyper::{body, client, server};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -23,7 +23,7 @@ use tokio::{
 };
 use tracing::{debug, error, warn};
 
-use super::Config;
+use super::{Config, TUNNEL_STATUS_SUCCESS};
 use crate::auth::Authenticator;
 
 type ConnectionPermit = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
@@ -156,7 +156,7 @@ async fn proxy(
             let _permit = permit.lock().ok().and_then(|mut slot| slot.take());
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
-                    if let Err(e) = tunnel(upgraded, upstream).await {
+                    if let Err(e) = tunnel(upgraded, upstream, config.idle_timeout).await {
                         error!("tunnel error: {}", e);
                     };
                 }
@@ -196,14 +196,28 @@ async fn proxy(
         req.headers_mut().remove(HOST);
         req.headers_mut().insert(HOST, host_header);
 
+        // RFC 9110 Section 7.6.3: an intermediary SHOULD add a Via field.
+        req.headers_mut()
+            .append(http::header::VIA, HeaderValue::from_static("1.1 bubble"));
+
         // Forward an origin-form request-target to the origin server.
-        let path_and_query = req
-            .uri()
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .filter(|pq| !pq.is_empty())
-            .unwrap_or("/");
-        let origin_form: http::Uri = match path_and_query.parse() {
+        // RFC 9112 Section 3.2.4: for an absolute-form OPTIONS request whose
+        // URI has an empty path and no query component, the last proxy MUST
+        // send "*" as the request-target.
+        let target = if req.method() == Method::OPTIONS
+            && req.uri().scheme_str().is_some()
+            && req.uri().query().is_none()
+            && req.uri().path() == "/"
+        {
+            "*"
+        } else {
+            req.uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .filter(|pq| !pq.is_empty())
+                .unwrap_or("/")
+        };
+        let origin_form: http::Uri = match target.parse() {
             Ok(uri) => uri,
             Err(_) => return Ok(bad_request("invalid request target")),
         };
@@ -507,17 +521,39 @@ async fn connect_tunnel_target(
     match tunnel_addr {
         Some(tunnel_addr) => {
             let mut s = TcpStream::connect(tunnel_addr).await?;
-            s.write_u16(addr.len() as u16).await?;
+            let len = u16::try_from(addr.len()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "tunnel target address is too long",
+                )
+            })?;
+            s.write_u16(len).await?;
             s.write_all(addr.as_bytes()).await?;
+
+            // Wait for the tunnel server to report whether it connected to the
+            // requested target before telling the client CONNECT succeeded.
+            let mut status = [0u8; 1];
+            s.read_exact(&mut status).await?;
+            if status[0] != TUNNEL_STATUS_SUCCESS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    format!("tunnel server failed to connect to {addr}"),
+                ));
+            }
             Ok(s)
         }
         None => TcpStream::connect(addr).await,
     }
 }
 
-async fn tunnel(upgraded: Upgraded, mut server: TcpStream) -> std::io::Result<()> {
+async fn tunnel(
+    upgraded: Upgraded,
+    mut server: TcpStream,
+    idle_timeout: Option<Duration>,
+) -> std::io::Result<()> {
     let mut upgraded = TokioIo::new(upgraded);
-    tokio::io::copy_bidirectional(&mut upgraded, &mut server).await?;
+    crate::proxy::copy_bidirectional_with_idle_timeout(&mut upgraded, &mut server, idle_timeout)
+        .await?;
 
     Ok(())
 }
